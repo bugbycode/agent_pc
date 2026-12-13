@@ -1,0 +1,52 @@
+appId: com.aistudio.netrelay.pc
+productName: NetRelay
+copyright: Copyright © 2026 NetRelay
+directories:
+  output: release
+  buildResources: public/assets
+files:
+  - dist/**/*
+  - dist-server/**/*
+  - electron/**/*
+  - package.json
+  - "!**/*.map"
+asar: true
+win:
+  icon: public/assets/ic_launcher_art_1796968781736.jpg
+  target:
+    - target: nsis
+      arch:
+        - x64
+        - arm64
+    - target: portable
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+mac:
+  category: public.app-category.utilities
+  icon: public/assets/ic_launcher_art_1796968781736.jpg
+  target:
+    - target: dmg
+      arch:
+        - x64
+        - arm64
+    - target: zip
+      arch:
+        - x64
+        - arm64
+linux:
+  category: Network
+  icon: public/assets/ic_launcher_art_1796968781736.jpg
+  target:
+    - target: AppImage
+      arch:
+        - x64
+        - arm64
+    - target: deb
+      arch:
+        - x64
+        - arm64

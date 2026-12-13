@@ -1,0 +1,42 @@
+{
+  "name": "netrelay",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "electron/main.cjs",
+  "scripts": {
+    "dev": "tsx server.ts",
+    "build": "vite build",
+    "build:server": "tsc -p tsconfig.server.json",
+    "build:pc": "npm run build && npm run build:server",
+    "start": "tsx server.ts",
+    "lint": "eslint .",
+    "electron:dev": "npx --yes electron .",
+    "dist:win": "npm run build:pc && npx --yes electron-builder --win",
+    "dist:mac": "npm run build:pc && npx --yes electron-builder --mac",
+    "dist:linux": "npm run build:pc && npx --yes electron-builder --linux"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "lucide-react": "^0.475.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.20.0",
+    "@tailwindcss/vite": "^4.0.6",
+    "@types/express": "^5.0.0",
+    "@types/node": "^22.13.4",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "^4.3.4",
+    "eslint": "^9.20.0",
+    "eslint-plugin-react-hooks": "^5.1.0",
+    "eslint-plugin-react-refresh": "^0.4.19",
+    "tailwindcss": "^4.0.6",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3",
+    "typescript-eslint": "^8.24.1",
+    "vite": "^6.1.1"
+  }
+}

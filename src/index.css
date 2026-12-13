@@ -1,0 +1,102 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@font-face {
+  font-family: "Space Grotesk";
+  src: url("/fonts/space_grotesk.ttf") format("truetype");
+  font-weight: 400 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Plus Jakarta Sans";
+  src: url("/fonts/plus_jakarta_sans.ttf") format("truetype");
+  font-weight: 400 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("/fonts/jetbrains_mono.ttf") format("truetype");
+  font-weight: 400 600;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  --nr-bg: #070C18;
+  --nr-surface: #0F172A;
+  --nr-surface-container: #162038;
+  --nr-surface-high: #1E293B;
+  --nr-outline: #334155;
+  --nr-cyan: #22D3EE;
+  --nr-cyan-muted: #0E7490;
+  --nr-indigo: #6366F1;
+  --nr-indigo-container: #312E81;
+  --nr-emerald: #10B981;
+  --nr-emerald-container: #064E3B;
+  --nr-amber: #F59E0B;
+  --nr-coral: #F43F5E;
+  --nr-coral-container: #4C0519;
+  --nr-text-primary: #F1F5F9;
+  --nr-text-secondary: #94A3B8;
+}
+
+@layer base {
+  body {
+    font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+    background-color: var(--nr-bg);
+    color: var(--nr-text-primary);
+  }
+
+  .font-display {
+    font-family: "Space Grotesk", "Plus Jakarta Sans", system-ui, sans-serif;
+  }
+
+  .font-mono-tabular {
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@keyframes orb-pulse-ring {
+  0% {
+    transform: scale(0.84);
+    opacity: 0.45;
+  }
+  100% {
+    transform: scale(1.18);
+    opacity: 0;
+  }
+}
+
+.orb-pulse-ring {
+  animation: orb-pulse-ring 1.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .orb-pulse-ring {
+    animation: none;
+  }
+}
+
+/* Custom subtle scrollbars matching slate surface */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.22);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.38);
+}

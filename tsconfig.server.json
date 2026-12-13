@@ -1,0 +1,25 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022"],
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "rootDir": ".",
+    "outDir": "dist-server",
+    "skipLibCheck": true,
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noFallthroughCasesInSwitch": true,
+    "esModuleInterop": true,
+    "resolveJsonModule": true
+  },
+  "include": [
+    "server.ts",
+    "src/pc/**/*.ts",
+    "src/model/**/*.ts",
+    "src/proxy/bugByCodeCodec.ts",
+    "src/proxy/ipPacketCodec.ts",
+    "src/proxy/routingEngine.ts"
+  ]
+}
