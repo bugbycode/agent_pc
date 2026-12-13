@@ -242,14 +242,12 @@ export const RoutingRuleMatcher = {
     return manualBoost + portBoost + targetRank;
   },
 
-  evaluate(
+  findBestMatchingRule(
     domain: string | null,
     ipInt: number | null,
     rules: RoutingRule[],
-    defaultMode: DefaultRoutingMode,
-    legacyBypassLan: boolean,
     port: number | null = null
-  ): RoutingRuleAction {
+  ): RoutingRule | null {
     let bestRule: RoutingRule | null = null;
     let bestScore = -1;
 
@@ -263,8 +261,28 @@ export const RoutingRuleMatcher = {
         }
       }
     }
+    return bestRule;
+  },
+
+  evaluate(
+    domain: string | null,
+    ipInt: number | null,
+    rules: RoutingRule[],
+    defaultMode: DefaultRoutingMode,
+    legacyBypassLan: boolean,
+    port: number | null = null
+  ): RoutingRuleAction {
+    const bestRule = this.findBestMatchingRule(domain, ipInt, rules, port);
 
     if (bestRule !== null) {
+      if (
+        defaultMode === DefaultRoutingMode.AUTO_PROBE_LOCAL_FIRST &&
+        bestRule.autoDetected &&
+        bestRule.action !== RoutingRuleAction.PROXY &&
+        this.hasSameRootDomainProxyRule(domain, rules)
+      ) {
+        return RoutingRuleAction.PROXY;
+      }
       return bestRule.action;
     }
 

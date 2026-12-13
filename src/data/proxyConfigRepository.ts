@@ -290,20 +290,14 @@ export class ProxyConfigRepository {
   }
 
   saveRoutingRule(rule: RoutingRule): RoutingRule[] {
-    const current = [...this.getRoutingRules()];
-    const normalizedId = rule.id.trim() || generateId();
-    const normalizedRule: RoutingRule = { ...rule, id: normalizedId };
-    const idx = current.findIndex(
-      (r) => r.id === normalizedId || r.pattern.toLowerCase() === normalizedRule.pattern.toLowerCase()
+    const updated = ProxyConfigRepository.applyManualRoutingRule(
+      this.getRoutingRules(),
+      rule,
+      Date.now()
     );
-    if (idx >= 0) {
-      current[idx] = { ...normalizedRule, id: current[idx].id };
-    } else {
-      current.unshift(normalizedRule);
-    }
-    localStorage.setItem(STORAGE_KEYS.ROUTING_RULES_JSON, JSON.stringify(current));
+    localStorage.setItem(STORAGE_KEYS.ROUTING_RULES_JSON, JSON.stringify(updated));
     this.persistToServer();
-    return current;
+    return updated;
   }
 
   deleteRoutingRule(ruleId: string): RoutingRule[] {
@@ -314,10 +308,17 @@ export class ProxyConfigRepository {
   }
 
   toggleRoutingRuleEnabled(ruleId: string, enabled: boolean): RoutingRule[] {
-    const updated = this.getRoutingRules().map((r) => (r.id === ruleId ? { ...r, enabled } : r));
-    localStorage.setItem(STORAGE_KEYS.ROUTING_RULES_JSON, JSON.stringify(updated));
+    const updated = this.getRoutingRules().map((r) =>
+      r.id === ruleId ? { ...r, enabled } : r
+    );
+    const toggled = updated.find((r) => r.id === ruleId);
+    const finalRules =
+      toggled && toggled.enabled && toggled.action === RoutingRuleAction.PROXY
+        ? ProxyConfigRepository.promoteSameDomainAutoRules(updated, toggled.pattern)
+        : updated;
+    localStorage.setItem(STORAGE_KEYS.ROUTING_RULES_JSON, JSON.stringify(finalRules));
     this.persistToServer();
-    return updated;
+    return finalRules;
   }
 
   saveAutoDetectedRule(pattern: string, action: RoutingRuleAction, note: string): RoutingRule[] {
@@ -432,7 +433,7 @@ export class ProxyConfigRepository {
           })
         );
       }
-      return out;
+      return this.promoteSameDomainAutoRules(out);
     } catch {
       return [];
     }
@@ -443,6 +444,31 @@ export class ProxyConfigRepository {
       return { ...rule, autoDetected: false };
     }
     return rule;
+  }
+
+  static applyManualRoutingRule(
+    current: RoutingRule[],
+    rule: RoutingRule,
+    now = Date.now()
+  ): RoutingRule[] {
+    const updatedList = [...current];
+    const normalizedId = rule.id.trim() || generateId();
+    const normalizedRule: RoutingRule = { ...rule, id: normalizedId };
+    const idx = updatedList.findIndex(
+      (r) =>
+        r.id === normalizedId ||
+        RoutingRuleMatcher.normalizePattern(r.pattern) ===
+          RoutingRuleMatcher.normalizePattern(normalizedRule.pattern)
+    );
+    if (idx >= 0) {
+      updatedList[idx] = { ...normalizedRule, id: updatedList[idx].id };
+    } else {
+      updatedList.unshift(normalizedRule);
+    }
+    if (normalizedRule.enabled && normalizedRule.action === RoutingRuleAction.PROXY) {
+      return this.promoteSameDomainAutoRules(updatedList, normalizedRule.pattern, now);
+    }
+    return updatedList;
   }
 
   static applyAutoDetectedRule(
@@ -482,7 +508,12 @@ export class ProxyConfigRepository {
       updatedList.unshift(newRule);
     }
 
-    const autoRules = updatedList.filter((r) => r.autoDetected);
+    const afterPromotion =
+      action === RoutingRuleAction.PROXY
+        ? this.promoteSameDomainAutoRules(updatedList, cleanPattern, now)
+        : updatedList;
+
+    const autoRules = afterPromotion.filter((r) => r.autoDetected);
     if (autoRules.length > MAX_AUTO_DETECTED_RULES) {
       const toRemoveCount = autoRules.length - MAX_AUTO_DETECTED_RULES;
       const oldestIds = new Set(
@@ -491,10 +522,51 @@ export class ProxyConfigRepository {
           .slice(0, toRemoveCount)
           .map((r) => r.id)
       );
-      return updatedList.filter((r) => !oldestIds.has(r.id));
+      return afterPromotion.filter((r) => !oldestIds.has(r.id));
     }
 
-    return updatedList;
+    return afterPromotion;
+  }
+
+  static promoteSameDomainAutoRules(
+    current: RoutingRule[],
+    sourcePattern: string | null = null,
+    now = Date.now()
+  ): RoutingRule[] {
+    const proxyRoots = new Set<string>();
+    if (sourcePattern !== null) {
+      const root = RoutingRuleMatcher.extractRootDomainFromPattern(sourcePattern);
+      if (!root) return current;
+      proxyRoots.add(root);
+    } else {
+      for (const rule of current) {
+        if (rule.enabled && rule.action === RoutingRuleAction.PROXY) {
+          const root = RoutingRuleMatcher.extractRootDomainFromPattern(rule.pattern);
+          if (root) proxyRoots.add(root);
+        }
+      }
+    }
+    if (proxyRoots.size === 0) return current;
+
+    let changed = false;
+    const result = current.map((rule) => {
+      if (rule.autoDetected && rule.action !== RoutingRuleAction.PROXY) {
+        const ruleRoot = RoutingRuleMatcher.extractRootDomainFromPattern(rule.pattern);
+        if (ruleRoot && proxyRoots.has(ruleRoot)) {
+          changed = true;
+          return {
+            ...rule,
+            action: RoutingRuleAction.PROXY,
+            enabled: true,
+            autoDetected: false,
+            note: `同域名(${ruleRoot})已走远程 · 自动升级为强制远程转发`,
+            updatedAtMillis: now,
+          };
+        }
+      }
+      return rule;
+    });
+    return changed ? result : current;
   }
 
   static resetAutoRulesForReprobe(current: RoutingRule[], now = Date.now()): RoutingRule[] {
