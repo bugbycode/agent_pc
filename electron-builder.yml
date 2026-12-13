@@ -40,6 +40,8 @@ mac:
         - arm64
 linux:
   category: Network
+  maintainer: NetRelay <support@netrelay.local>
+  syncDesktopName: true
   icon: public/assets/icon.png
   target:
     - target: AppImage
