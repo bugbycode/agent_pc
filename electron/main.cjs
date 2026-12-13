@@ -92,11 +92,15 @@ async function stopEmbeddedDaemon() {
   }
 }
 
-function createTray() {
-  const iconPath = path.join(__dirname, '..', 'dist', 'assets', 'ic_launcher_art_1796968781736.jpg');
-  const fallbackIcon = path.join(__dirname, '..', 'public', 'assets', 'ic_launcher_art_1796968781736.jpg');
+function resolveAppIcon() {
+  const iconPath = path.join(__dirname, '..', 'dist', 'assets', 'icon.png');
+  const fallbackIcon = path.join(__dirname, '..', 'public', 'assets', 'icon.png');
   const image = nativeImage.createFromPath(iconPath);
-  const trayImage = (image.isEmpty() ? nativeImage.createFromPath(fallbackIcon) : image).resize({
+  return image.isEmpty() ? nativeImage.createFromPath(fallbackIcon) : image;
+}
+
+function createTray() {
+  const trayImage = resolveAppIcon().resize({
     width: 18,
     height: 18,
   });
@@ -148,6 +152,7 @@ function createWindow() {
     minHeight: 680,
     backgroundColor: '#070C18',
     title: 'NetRelay',
+    icon: resolveAppIcon(),
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),

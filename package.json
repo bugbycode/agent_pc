@@ -1,6 +1,8 @@
 {
   "name": "netrelay",
   "version": "1.0.0",
+  "description": "Cross-platform PC proxy client supporting mTLS Mux, SOCKS5, and HTTP CONNECT tunnels.",
+  "author": "NetRelay",
   "private": true,
   "type": "module",
   "main": "electron/main.cjs",

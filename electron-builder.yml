@@ -12,7 +12,7 @@ files:
   - "!**/*.map"
 asar: true
 win:
-  icon: public/assets/ic_launcher_art_1796968781736.jpg
+  icon: public/assets/icon.png
   target:
     - target: nsis
       arch:
@@ -28,7 +28,7 @@ nsis:
   createStartMenuShortcut: true
 mac:
   category: public.app-category.utilities
-  icon: public/assets/ic_launcher_art_1796968781736.jpg
+  icon: public/assets/icon.png
   target:
     - target: dmg
       arch:
@@ -40,7 +40,7 @@ mac:
         - arm64
 linux:
   category: Network
-  icon: public/assets/ic_launcher_art_1796968781736.jpg
+  icon: public/assets/icon.png
   target:
     - target: AppImage
       arch:
