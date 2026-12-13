@@ -6,6 +6,7 @@ import { Duplex } from 'node:stream';
 import {
   ConnectionStatus,
   DEFAULT_PROXY_SETTINGS,
+  DefaultRoutingMode,
   INITIAL_TRAFFIC_SNAPSHOT,
   LogLevel,
   PROXY_PROTOCOL_META,
@@ -510,7 +511,9 @@ export class PcProxyEngine extends EventEmitter {
   private routeRecords: RouteTraceRecord[] = [];
   private autoRuleUpdates: AutoRuleUpdate[] = [];
   private probeCache = new Map<string, 'LOCAL_DIRECT' | 'REMOTE_PROXY'>();
+  private inflightProbes = new Map<string, Promise<'LOCAL_DIRECT' | 'REMOTE_PROXY' | null>>();
   private probedProxyRootDomains = new Set<string>();
+  private pendingInheritedProxyKeys = new Set<string>();
 
   private logSeq = 0;
   private bytesUp = 0;
@@ -551,16 +554,74 @@ export class PcProxyEngine extends EventEmitter {
 
   updateConfig(settings: ProxySettings, rules: RoutingRule[]) {
     const modeChanged = this.settings.defaultRoutingMode !== settings.defaultRoutingMode;
+    const oldRules = this.rules;
     this.settings = settings;
     this.rules = rules;
     this.syncProbedProxyRootDomains(rules);
+
+    const newRulePatterns = new Set<string>();
+    for (const r of rules) {
+      newRulePatterns.add(RoutingRuleMatcher.normalizePattern(r.pattern));
+    }
+    for (const old of oldRules) {
+      const normalizedOld = RoutingRuleMatcher.normalizePattern(old.pattern);
+      if (!newRulePatterns.has(normalizedOld)) {
+        this.pendingInheritedProxyKeys.delete(normalizedOld);
+      }
+    }
+    for (const key of this.pendingInheritedProxyKeys) {
+      const root = RoutingRuleMatcher.extractRootDomainFromPattern(key);
+      if (!root || !this.probedProxyRootDomains.has(root)) {
+        this.pendingInheritedProxyKeys.delete(key);
+      }
+    }
+
     if (modeChanged) {
       this.probeCache.clear();
+      this.pendingInheritedProxyKeys.clear();
+      return;
+    }
+
+    const oldByPattern = new Map<string, RoutingRule>();
+    for (const r of oldRules) oldByPattern.set(RoutingRuleMatcher.normalizePattern(r.pattern), r);
+    const newByPattern = new Map<string, RoutingRule>();
+    for (const r of rules) newByPattern.set(RoutingRuleMatcher.normalizePattern(r.pattern), r);
+
+    const allPatterns = new Set([...oldByPattern.keys(), ...newByPattern.keys()]);
+    let clearAllProbeCache = false;
+    const keysToRemove: string[] = [];
+
+    for (const pattern of allPatterns) {
+      const oldRule = oldByPattern.get(pattern);
+      const updatedRule = newByPattern.get(pattern);
+      const behaviorChanged =
+        !oldRule ||
+        !updatedRule ||
+        oldRule.action !== updatedRule.action ||
+        oldRule.enabled !== updatedRule.enabled;
+      if (behaviorChanged) {
+        if (pattern.includes(':')) {
+          keysToRemove.push(pattern);
+        } else {
+          clearAllProbeCache = true;
+          break;
+        }
+      }
+    }
+
+    if (clearAllProbeCache) {
+      this.probeCache.clear();
+    } else {
+      for (const key of keysToRemove) {
+        this.probeCache.delete(key);
+      }
     }
   }
 
   clearProbeCache() {
     this.probeCache.clear();
+    this.inflightProbes.clear();
+    this.pendingInheritedProxyKeys.clear();
     this.routeRecords = [];
     this.syncProbedProxyRootDomains(this.rules);
   }
@@ -621,6 +682,8 @@ export class PcProxyEngine extends EventEmitter {
     this.lastSampleDown = 0;
     this.lastSampleTimeMs = Date.now();
     this.probeCache.clear();
+    this.inflightProbes.clear();
+    this.pendingInheritedProxyKeys.clear();
     this.syncProbedProxyRootDomains(rules);
 
     const endpoint = `${profile.host}:${profile.port}`;
@@ -967,6 +1030,49 @@ export class PcProxyEngine extends EventEmitter {
     });
   }
 
+  private persistInheritedProxyRuleIfNeeded(
+    targetHost: string,
+    targetPort: number,
+    rootDomain: string
+  ) {
+    const ruleKey = RoutingRuleMatcher.normalizePattern(`${targetHost}:${targetPort}`);
+    if (!ruleKey || this.pendingInheritedProxyKeys.has(ruleKey)) return;
+    this.pendingInheritedProxyKeys.add(ruleKey);
+    this.addLog(
+      LogLevel.PROTOCOL,
+      '分流探测',
+      `同域名免测锁定: ${ruleKey} (关联主域名 ${rootDomain}) -> 自动添加强制远程转发规则`
+    );
+    this.autoRuleUpdates.push({
+      pattern: ruleKey,
+      action: RoutingRuleAction.PROXY,
+      note: `同域名(${rootDomain})已走远程 · 免测锁定强制远程转发`,
+      updatedAtMillis: Date.now(),
+    });
+  }
+
+  private resolveInheritedRootDomain(
+    domain: string | null,
+    hasExplicitMatch: boolean
+  ): string | null {
+    if (
+      this.settings.defaultRoutingMode !== DefaultRoutingMode.AUTO_PROBE_LOCAL_FIRST ||
+      domain === null ||
+      hasExplicitMatch
+    ) {
+      return null;
+    }
+    const root = RoutingRuleMatcher.extractRootDomain(domain);
+    if (!root) return null;
+    if (
+      this.probedProxyRootDomains.has(root) ||
+      RoutingRuleMatcher.hasSameRootDomainProxyRule(domain, this.rules)
+    ) {
+      return root;
+    }
+    return null;
+  }
+
   private async openRoutedUpstream(targetHost: string, targetPort: number): Promise<Duplex> {
     const ipInt = parseIpv4OrNull(targetHost);
     const domain = ipInt === null ? targetHost : null;
@@ -997,12 +1103,16 @@ export class PcProxyEngine extends EventEmitter {
     );
 
     const rootDomain = domain ? RoutingRuleMatcher.extractRootDomain(domain) : null;
+    const hasExplicitMatch = RoutingRuleMatcher.hasMatchingRule(
+      domain,
+      resolvedIpInt,
+      this.rules,
+      targetPort
+    );
+    const inheritedRootDomain = this.resolveInheritedRootDomain(domain, hasExplicitMatch);
+
     const decision =
-      rawDecision === RoutingRuleAction.AUTO &&
-      domain !== null &&
-      !RoutingRuleMatcher.hasMatchingRule(domain, resolvedIpInt, this.rules, targetPort) &&
-      rootDomain !== null &&
-      this.probedProxyRootDomains.has(rootDomain)
+      rawDecision === RoutingRuleAction.AUTO && inheritedRootDomain !== null
         ? RoutingRuleAction.PROXY
         : rawDecision;
 
@@ -1013,12 +1123,15 @@ export class PcProxyEngine extends EventEmitter {
     }
 
     if (decision === RoutingRuleAction.PROXY) {
+      if (inheritedRootDomain !== null) {
+        this.persistInheritedProxyRuleIfNeeded(targetHost, targetPort, inheritedRootDomain);
+      }
       const stream = await this.openUpstreamProxyStream(targetHost, targetPort);
       this.recordRoute(targetHost, resolvedIp, targetPort, RouteOutcome.RULE_PROXY);
       return stream;
     }
 
-    const cacheKey = `${targetHost.toLowerCase()}:${targetPort}`;
+    const cacheKey = RoutingRuleMatcher.normalizePattern(`${targetHost}:${targetPort}`);
     const cached = this.probeCache.get(cacheKey);
     if (cached === 'LOCAL_DIRECT') {
       const stream = await this.openDirectStream(targetHost, targetPort);
@@ -1031,6 +1144,45 @@ export class PcProxyEngine extends EventEmitter {
       return stream;
     }
 
+    const existingInflight = this.inflightProbes.get(cacheKey);
+    if (existingInflight) {
+      const awaited = await existingInflight;
+      if (awaited === 'LOCAL_DIRECT') {
+        const stream = await this.openDirectStream(targetHost, targetPort);
+        this.recordRoute(targetHost, resolvedIp, targetPort, RouteOutcome.AUTO_LOCAL);
+        return stream;
+      }
+      if (awaited === 'REMOTE_PROXY') {
+        const stream = await this.openUpstreamProxyStream(targetHost, targetPort);
+        this.recordRoute(targetHost, resolvedIp, targetPort, RouteOutcome.AUTO_PROXY);
+        return stream;
+      }
+    }
+
+    let resolveInflight!: (val: 'LOCAL_DIRECT' | 'REMOTE_PROXY' | null) => void;
+    const inflightPromise = new Promise<'LOCAL_DIRECT' | 'REMOTE_PROXY' | null>((res) => {
+      resolveInflight = res;
+    });
+    this.inflightProbes.set(cacheKey, inflightPromise);
+
+    // Re-check same-domain proxy inheritance inside probe lock in case a sibling subdomain resolved right before us
+    const lateInheritedRoot = this.resolveInheritedRootDomain(domain, hasExplicitMatch);
+    if (lateInheritedRoot !== null) {
+      try {
+        const stream = await this.openUpstreamProxyStream(targetHost, targetPort);
+        this.probeCache.set(cacheKey, 'REMOTE_PROXY');
+        resolveInflight('REMOTE_PROXY');
+        this.inflightProbes.delete(cacheKey);
+        this.recordRoute(targetHost, resolvedIp, targetPort, RouteOutcome.RULE_PROXY);
+        this.persistInheritedProxyRuleIfNeeded(targetHost, targetPort, lateInheritedRoot);
+        return stream;
+      } catch (err) {
+        resolveInflight(null);
+        this.inflightProbes.delete(cacheKey);
+        throw err;
+      }
+    }
+
     // Step 1: Test local reachability first
     try {
       if (LocalProbeEvaluator.isHttpPort(targetPort)) {
@@ -1038,6 +1190,8 @@ export class PcProxyEngine extends EventEmitter {
       }
       const localStream = await this.openDirectStream(targetHost, targetPort, 2500);
       this.probeCache.set(cacheKey, 'LOCAL_DIRECT');
+      resolveInflight('LOCAL_DIRECT');
+      this.inflightProbes.delete(cacheKey);
       this.recordRoute(targetHost, resolvedIp, targetPort, RouteOutcome.AUTO_LOCAL);
       this.autoRuleUpdates.push({
         pattern: cacheKey,
@@ -1059,6 +1213,9 @@ export class PcProxyEngine extends EventEmitter {
         if (rootDomain) {
           this.probedProxyRootDomains.add(rootDomain);
         }
+        this.pendingInheritedProxyKeys.add(cacheKey);
+        resolveInflight('REMOTE_PROXY');
+        this.inflightProbes.delete(cacheKey);
         this.recordRoute(targetHost, resolvedIp, targetPort, RouteOutcome.AUTO_PROXY);
         this.autoRuleUpdates.push({
           pattern: cacheKey,
@@ -1073,7 +1230,14 @@ export class PcProxyEngine extends EventEmitter {
         );
         return remoteStream;
       } catch (remoteErr) {
+        resolveInflight(null);
+        this.inflightProbes.delete(cacheKey);
         this.recordRoute(targetHost, resolvedIp, targetPort, RouteOutcome.AUTO_FALLBACK_LOCAL);
+        this.addLog(
+          LogLevel.WARN,
+          '分流探测',
+          `首次连接 ${cacheKey} -> ${reason} 且服务端不可达，本次未写入规则（下次访问将重试）`
+        );
         throw remoteErr;
       }
     }

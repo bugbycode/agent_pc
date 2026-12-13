@@ -8,6 +8,7 @@ import {
   RoutingRule,
   RoutingRuleAction,
 } from '../model/proxyModels';
+import { RoutingRuleMatcher } from '../proxy/routingEngine';
 
 const STORAGE_KEYS = {
   SERVERS_JSON: 'netrelay_servers_json',
@@ -320,7 +321,7 @@ export class ProxyConfigRepository {
   }
 
   saveAutoDetectedRule(pattern: string, action: RoutingRuleAction, note: string): RoutingRule[] {
-    const cleanPattern = pattern.trim().toLowerCase();
+    const cleanPattern = RoutingRuleMatcher.normalizePattern(pattern);
     if (!cleanPattern) return this.getRoutingRules();
     const current = this.getRoutingRules();
     const updated = ProxyConfigRepository.applyAutoDetectedRule(
@@ -451,11 +452,13 @@ export class ProxyConfigRepository {
     note: string,
     now = Date.now()
   ): RoutingRule[] {
-    const cleanPattern = pattern.trim().toLowerCase();
+    const cleanPattern = RoutingRuleMatcher.normalizePattern(pattern);
     if (!cleanPattern) return current;
 
     const updatedList = [...current];
-    const idx = updatedList.findIndex((r) => r.pattern.toLowerCase() === cleanPattern);
+    const idx = updatedList.findIndex(
+      (r) => RoutingRuleMatcher.normalizePattern(r.pattern) === cleanPattern
+    );
     const existing = idx >= 0 ? updatedList[idx] : null;
 
     if (existing !== null && !existing.autoDetected && existing.action !== RoutingRuleAction.AUTO) {
