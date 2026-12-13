@@ -191,6 +191,14 @@ export function useProxyViewModel(options: {
     autoConnectRanRef.current = true;
 
     const bootstrap = async () => {
+      const { hydrated } = await proxyConfigRepository.hydrateFromServer();
+      if (hydrated) {
+        setServers(proxyConfigRepository.getServers());
+        setActiveServerId(proxyConfigRepository.getActiveServerId());
+        setSettings(proxyConfigRepository.getSettings());
+        setRoutingRules(proxyConfigRepository.getRoutingRules());
+      }
+
       const daemonSnap = await syncOnceFromDaemon();
       setHasAttemptedAutoConnect(true);
 

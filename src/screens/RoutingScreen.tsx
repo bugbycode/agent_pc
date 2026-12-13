@@ -300,7 +300,7 @@ const RulesListPane: React.FC<RulesListPaneProps> = ({
             {rules.length === 0 ? '访问站点后会自动添加到此处' : '没有匹配的规则'}
           </div>
           <p className="mt-1 max-w-xl text-[13px] leading-5 text-[#94A3B8]">
-            首次访问站点端口时会自动测试本地网络是否可达；不可达将走服务端转发并锁定为强制远程规则，除非手动改为本地直连，否则再次访问不再重测。
+            首次访问站点端口时会自动测试本地网络是否可达；不可达将走服务端转发并锁定为强制远程规则（同主域名的根域或子域均免测直走远程），除非手动改为本地直连。
           </p>
           {rules.length === 0 && (
             <button

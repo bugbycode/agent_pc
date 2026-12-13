@@ -36,6 +36,107 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
 }
 
 export class ProxyConfigRepository {
+  private syncQueue: Promise<void> = Promise.resolve();
+
+  private persistToServer(): void {
+    if (typeof fetch !== 'function') return;
+    const snapshot = {
+      servers: this.getServers(),
+      activeServerId: this.getActiveServerId(),
+      settings: this.getSettings(),
+      routingRules: this.getRoutingRules(),
+    };
+
+    const send = async () => {
+      try {
+        await fetch('/api/config', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(snapshot),
+        });
+      } catch {
+        // Ignore transient server sync errors when offline
+      }
+    };
+
+    this.syncQueue = this.syncQueue.then(send, send);
+  }
+
+  async hydrateFromServer(): Promise<{ hydrated: boolean }> {
+    if (typeof fetch !== 'function') return { hydrated: false };
+    try {
+      const res = await fetch('/api/config');
+      if (!res.ok) return { hydrated: false };
+      const data = (await res.json()) as {
+        ok?: boolean;
+        exists?: boolean;
+        config?: {
+          servers?: unknown[];
+          activeServerId?: string | null;
+          settings?: Partial<ProxySettings>;
+          routingRules?: unknown[];
+        };
+      };
+      if (!data.ok || !data.config) return { hydrated: false };
+
+      if (data.exists) {
+        const servers = ProxyConfigRepository.decodeServers(
+          JSON.stringify(data.config.servers ?? [])
+        );
+        const rules = ProxyConfigRepository.decodeRoutingRules(
+          JSON.stringify(data.config.routingRules ?? [])
+        );
+        const rawSettings = data.config.settings ?? {};
+        const mtuRaw =
+          typeof rawSettings.mtu === 'number' ? rawSettings.mtu : DEFAULT_PROXY_SETTINGS.mtu;
+        const mode = Object.values(DefaultRoutingMode).includes(
+          rawSettings.defaultRoutingMode as DefaultRoutingMode
+        )
+          ? (rawSettings.defaultRoutingMode as DefaultRoutingMode)
+          : DEFAULT_PROXY_SETTINGS.defaultRoutingMode;
+        const normalizedSettings: ProxySettings = {
+          autoConnectOnLaunch:
+            typeof rawSettings.autoConnectOnLaunch === 'boolean'
+              ? rawSettings.autoConnectOnLaunch
+              : DEFAULT_PROXY_SETTINGS.autoConnectOnLaunch,
+          autoStartOnBoot:
+            typeof rawSettings.autoStartOnBoot === 'boolean'
+              ? rawSettings.autoStartOnBoot
+              : DEFAULT_PROXY_SETTINGS.autoStartOnBoot,
+          bypassLan:
+            typeof rawSettings.bypassLan === 'boolean'
+              ? rawSettings.bypassLan
+              : DEFAULT_PROXY_SETTINGS.bypassLan,
+          mtu: Math.min(1500, Math.max(1280, mtuRaw)),
+          defaultRoutingMode: mode,
+        };
+
+        const activeId =
+          typeof data.config.activeServerId === 'string' &&
+          servers.some((s) => s.id === data.config?.activeServerId)
+            ? data.config.activeServerId
+            : (servers[0]?.id ?? '');
+
+        localStorage.setItem(STORAGE_KEYS.SERVERS_JSON, JSON.stringify(servers));
+        localStorage.setItem(STORAGE_KEYS.ACTIVE_SERVER_ID, activeId);
+        localStorage.setItem(STORAGE_KEYS.SETTINGS_JSON, JSON.stringify(normalizedSettings));
+        localStorage.setItem(STORAGE_KEYS.ROUTING_RULES_JSON, JSON.stringify(rules));
+        return { hydrated: true };
+      }
+
+      const hasLocalData =
+        Boolean(localStorage.getItem(STORAGE_KEYS.SERVERS_JSON)) ||
+        Boolean(localStorage.getItem(STORAGE_KEYS.ROUTING_RULES_JSON)) ||
+        Boolean(localStorage.getItem(STORAGE_KEYS.SETTINGS_JSON));
+      if (hasLocalData) {
+        this.persistToServer();
+      }
+      return { hydrated: false };
+    } catch {
+      return { hydrated: false };
+    }
+  }
+
   getServers(): ProxyServerProfile[] {
     try {
       return ProxyConfigRepository.decodeServers(localStorage.getItem(STORAGE_KEYS.SERVERS_JSON));
@@ -161,6 +262,7 @@ export class ProxyConfigRepository {
     if (setAsActive || !localStorage.getItem(STORAGE_KEYS.ACTIVE_SERVER_ID)) {
       localStorage.setItem(STORAGE_KEYS.ACTIVE_SERVER_ID, normalized.id);
     }
+    this.persistToServer();
     return current;
   }
 
@@ -170,16 +272,19 @@ export class ProxyConfigRepository {
     if (localStorage.getItem(STORAGE_KEYS.ACTIVE_SERVER_ID) === serverId) {
       localStorage.setItem(STORAGE_KEYS.ACTIVE_SERVER_ID, updated[0]?.id ?? '');
     }
+    this.persistToServer();
     return updated;
   }
 
   setActiveServer(serverId: string) {
     localStorage.setItem(STORAGE_KEYS.ACTIVE_SERVER_ID, serverId);
+    this.persistToServer();
   }
 
   updateServerLatency(serverId: string, latencyMs: number | null): ProxyServerProfile[] {
     const updated = this.getServers().map((s) => (s.id === serverId ? { ...s, latencyMs } : s));
     localStorage.setItem(STORAGE_KEYS.SERVERS_JSON, JSON.stringify(updated));
+    this.persistToServer();
     return updated;
   }
 
@@ -196,18 +301,21 @@ export class ProxyConfigRepository {
       current.unshift(normalizedRule);
     }
     localStorage.setItem(STORAGE_KEYS.ROUTING_RULES_JSON, JSON.stringify(current));
+    this.persistToServer();
     return current;
   }
 
   deleteRoutingRule(ruleId: string): RoutingRule[] {
     const updated = this.getRoutingRules().filter((r) => r.id !== ruleId);
     localStorage.setItem(STORAGE_KEYS.ROUTING_RULES_JSON, JSON.stringify(updated));
+    this.persistToServer();
     return updated;
   }
 
   toggleRoutingRuleEnabled(ruleId: string, enabled: boolean): RoutingRule[] {
     const updated = this.getRoutingRules().map((r) => (r.id === ruleId ? { ...r, enabled } : r));
     localStorage.setItem(STORAGE_KEYS.ROUTING_RULES_JSON, JSON.stringify(updated));
+    this.persistToServer();
     return updated;
   }
 
@@ -223,6 +331,7 @@ export class ProxyConfigRepository {
       Date.now()
     );
     localStorage.setItem(STORAGE_KEYS.ROUTING_RULES_JSON, JSON.stringify(updated));
+    this.persistToServer();
     return updated;
   }
 
@@ -232,12 +341,14 @@ export class ProxyConfigRepository {
       Date.now()
     );
     localStorage.setItem(STORAGE_KEYS.ROUTING_RULES_JSON, JSON.stringify(updated));
+    this.persistToServer();
     return updated;
   }
 
   clearAutoDetectedRules(): RoutingRule[] {
     const updated = ProxyConfigRepository.removeAutoRulesKeepingForced(this.getRoutingRules());
     localStorage.setItem(STORAGE_KEYS.ROUTING_RULES_JSON, JSON.stringify(updated));
+    this.persistToServer();
     return updated;
   }
 
@@ -249,6 +360,7 @@ export class ProxyConfigRepository {
       mtu: Math.min(1500, Math.max(1280, next.mtu)),
     };
     localStorage.setItem(STORAGE_KEYS.SETTINGS_JSON, JSON.stringify(clamped));
+    this.persistToServer();
     return clamped;
   }
 

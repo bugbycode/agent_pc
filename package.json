@@ -17,10 +17,10 @@
     "build:pc": "npm run build && npm run build:server",
     "start": "tsx server.ts",
     "lint": "eslint .",
-    "electron:dev": "npx --yes electron .",
-    "dist:win": "npm run build:pc && npx --yes electron-builder --win",
-    "dist:mac": "npm run build:pc && npx --yes electron-builder --mac",
-    "dist:linux": "npm run build:pc && npx --yes electron-builder --linux"
+    "electron:dev": "node electron/run.cjs dev",
+    "dist:win": "node electron/run.cjs build --win",
+    "dist:mac": "node electron/run.cjs build --mac",
+    "dist:linux": "node electron/run.cjs build --linux"
   },
   "dependencies": {
     "express": "^4.21.2",

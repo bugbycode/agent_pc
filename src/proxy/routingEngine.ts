@@ -25,6 +25,25 @@ export function splitTargetAndPort(normalized: string): [string, string | null] 
   return [normalized.slice(0, colonIdx), normalized.slice(colonIdx + 1)];
 }
 
+const SECOND_LEVEL_PUBLIC_LABELS = new Set([
+  'com',
+  'net',
+  'org',
+  'edu',
+  'gov',
+  'mil',
+  'ac',
+  'co',
+  'ne',
+  'or',
+  'go',
+  'ad',
+  'me',
+  'id',
+  'biz',
+  'info',
+]);
+
 export const RoutingRuleMatcher = {
   normalizePattern(raw: string): string {
     let cleaned = raw.trim().toLowerCase();
@@ -119,6 +138,33 @@ export const RoutingRuleMatcher = {
     return RuleTargetType.EXACT_DOMAIN;
   },
 
+  extractRootDomain(host: string | null | undefined): string | null {
+    const clean = host?.trim().toLowerCase().replace(/\.+$/, '');
+    if (!clean || clean.includes('/') || clean.includes('*')) return null;
+    if (parseIpv4OrNull(clean) !== null) return null;
+    const labels = clean.split('.');
+    if (labels.length < 2 || labels.some((l) => l.length === 0)) return null;
+    const last = labels[labels.length - 1];
+    if (last === 'localhost') return null;
+    if (
+      labels.length >= 3 &&
+      last.length === 2 &&
+      SECOND_LEVEL_PUBLIC_LABELS.has(labels[labels.length - 2])
+    ) {
+      return labels.slice(-3).join('.');
+    }
+    return labels.slice(-2).join('.');
+  },
+
+  extractRootDomainFromPattern(rawPattern: string): string | null {
+    const [target] = splitTargetAndPort(this.normalizePattern(rawPattern));
+    if (!target || target.includes('/')) return null;
+    let cleanHost = target;
+    if (target.startsWith('*.')) cleanHost = target.slice(2);
+    else if (target.startsWith('.')) cleanHost = target.slice(1);
+    return this.extractRootDomain(cleanHost);
+  },
+
   matches(
     rawPattern: string,
     domain: string | null,
@@ -165,6 +211,26 @@ export const RoutingRuleMatcher = {
     return cleanDomain === target;
   },
 
+  hasMatchingRule(
+    domain: string | null,
+    ipInt: number | null,
+    rules: RoutingRule[],
+    port: number | null = null
+  ): boolean {
+    return rules.some((rule) => rule.enabled && this.matches(rule.pattern, domain, ipInt, port));
+  },
+
+  hasSameRootDomainProxyRule(domain: string | null, rules: RoutingRule[]): boolean {
+    const root = this.extractRootDomain(domain);
+    if (!root) return false;
+    return rules.some(
+      (rule) =>
+        rule.enabled &&
+        rule.action === RoutingRuleAction.PROXY &&
+        this.extractRootDomainFromPattern(rule.pattern) === root
+    );
+  },
+
   ruleSpecificityScore(rule: RoutingRule): number {
     const [target, portStr] = splitTargetAndPort(this.normalizePattern(rule.pattern));
     const manualBoost = rule.autoDetected ? 0 : 100;
@@ -204,7 +270,9 @@ export const RoutingRuleMatcher = {
 
     switch (defaultMode) {
       case DefaultRoutingMode.AUTO_PROBE_LOCAL_FIRST:
-        return RoutingRuleAction.AUTO;
+        return this.hasSameRootDomainProxyRule(domain, rules)
+          ? RoutingRuleAction.PROXY
+          : RoutingRuleAction.AUTO;
       case DefaultRoutingMode.PROXY_ALL:
         if (legacyBypassLan && ipInt !== null && isPrivateOrReservedIp(ipInt)) {
           return RoutingRuleAction.DIRECT;

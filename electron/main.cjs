@@ -10,17 +10,26 @@ let serverProcess = null;
 let serverPort = 0;
 let isQuitting = false;
 
-function getFreePort() {
-  return new Promise((resolve, reject) => {
+function tryListenPort(port) {
+  return new Promise((resolve) => {
     const srv = net.createServer();
     srv.unref();
-    srv.on('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
+    srv.once('error', () => resolve(null));
+    srv.listen(port, '127.0.0.1', () => {
       const addr = srv.address();
-      const port = typeof addr === 'object' && addr ? addr.port : 3000;
-      srv.close(() => resolve(port));
+      const boundPort = typeof addr === 'object' && addr ? addr.port : port;
+      srv.close(() => resolve(boundPort));
     });
   });
+}
+
+async function getStableLocalPort() {
+  for (let p = 39300; p <= 39310; p++) {
+    const okPort = await tryListenPort(p);
+    if (okPort !== null) return okPort;
+  }
+  const fallback = await tryListenPort(0);
+  return fallback ?? 39300;
 }
 
 function requestJson(port, method, urlPath) {
@@ -57,7 +66,7 @@ async function waitForServerReady(port, retries = 40) {
 }
 
 async function startEmbeddedDaemon() {
-  serverPort = await getFreePort();
+  serverPort = await getStableLocalPort();
   const serverEntry = path.join(__dirname, '..', 'dist-server', 'server.js');
   serverProcess = spawn(process.execPath, [serverEntry], {
     env: {
@@ -66,6 +75,7 @@ async function startEmbeddedDaemon() {
       NODE_ENV: 'production',
       HOST: '127.0.0.1',
       PORT: String(serverPort),
+      NETRELAY_DATA_DIR: app.getPath('userData'),
     },
     stdio: 'pipe',
   });

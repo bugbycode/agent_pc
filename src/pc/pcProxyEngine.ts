@@ -510,6 +510,7 @@ export class PcProxyEngine extends EventEmitter {
   private routeRecords: RouteTraceRecord[] = [];
   private autoRuleUpdates: AutoRuleUpdate[] = [];
   private probeCache = new Map<string, 'LOCAL_DIRECT' | 'REMOTE_PROXY'>();
+  private probedProxyRootDomains = new Set<string>();
 
   private logSeq = 0;
   private bytesUp = 0;
@@ -536,10 +537,23 @@ export class PcProxyEngine extends EventEmitter {
     return out;
   }
 
+  private syncProbedProxyRootDomains(rules: RoutingRule[]) {
+    this.probedProxyRootDomains.clear();
+    for (const rule of rules) {
+      if (rule.enabled && rule.action === RoutingRuleAction.PROXY) {
+        const root = RoutingRuleMatcher.extractRootDomainFromPattern(rule.pattern);
+        if (root) {
+          this.probedProxyRootDomains.add(root);
+        }
+      }
+    }
+  }
+
   updateConfig(settings: ProxySettings, rules: RoutingRule[]) {
     const modeChanged = this.settings.defaultRoutingMode !== settings.defaultRoutingMode;
     this.settings = settings;
     this.rules = rules;
+    this.syncProbedProxyRootDomains(rules);
     if (modeChanged) {
       this.probeCache.clear();
     }
@@ -548,6 +562,7 @@ export class PcProxyEngine extends EventEmitter {
   clearProbeCache() {
     this.probeCache.clear();
     this.routeRecords = [];
+    this.syncProbedProxyRootDomains(this.rules);
   }
 
   clearLogs() {
@@ -606,6 +621,7 @@ export class PcProxyEngine extends EventEmitter {
     this.lastSampleDown = 0;
     this.lastSampleTimeMs = Date.now();
     this.probeCache.clear();
+    this.syncProbedProxyRootDomains(rules);
 
     const endpoint = `${profile.host}:${profile.port}`;
     const protoName = PROXY_PROTOCOL_META[profile.protocol].displayName;
@@ -890,10 +906,14 @@ export class PcProxyEngine extends EventEmitter {
     return openUpstreamHttpConnect(profile, targetHost, targetPort);
   }
 
-  private async openDirectStream(targetHost: string, targetPort: number): Promise<net.Socket> {
+  private async openDirectStream(
+    targetHost: string,
+    targetPort: number,
+    timeoutMs = 5000
+  ): Promise<net.Socket> {
     return new Promise((resolve, reject) => {
       const sock = net.createConnection({ host: targetHost, port: targetPort });
-      sock.setTimeout(5000, () => {
+      sock.setTimeout(timeoutMs, () => {
         sock.destroy();
         reject(new Error('本地连接超时'));
       });
@@ -906,8 +926,50 @@ export class PcProxyEngine extends EventEmitter {
     });
   }
 
+  private async probeHttpReachable(targetHost: string, targetPort: number): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const sock = net.createConnection({ host: targetHost, port: targetPort });
+      let settled = false;
+      const done = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        sock.destroy();
+        if (err) reject(err);
+        else resolve();
+      };
+      sock.setTimeout(2200, () => done(new Error('本地 HTTP 响应超时')));
+      sock.on('error', (err) => done(err));
+      sock.on('connect', () => {
+        sock.write(LocalProbeEvaluator.buildHeadProbeRequest(targetHost), 'latin1');
+      });
+      sock.on('data', (chunk) => {
+        const text = chunk.toString('latin1');
+        const statusLine = text.split(/\r?\n/).find((l) => l.trim().length > 0);
+        const code = LocalProbeEvaluator.parseHttpStatusCode(statusLine);
+        if (code === null) {
+          done(new Error('本地 HTTP 响应无效或被重置'));
+          return;
+        }
+        if (LocalProbeEvaluator.isBlockedOrUnreachableHttpStatus(code)) {
+          done(new Error(`本地返回 HTTP ${code}`));
+          return;
+        }
+        const locLine = text
+          .split(/\r?\n/)
+          .find((l) => l.toLowerCase().startsWith('location:'));
+        const loc = locLine ? locLine.slice(locLine.indexOf(':') + 1).trim() : null;
+        if (LocalProbeEvaluator.isLoopbackHijackRedirect(code, loc)) {
+          done(new Error(`本地 HTTP 重定向劫持 (${code})`));
+          return;
+        }
+        done();
+      });
+    });
+  }
+
   private async openRoutedUpstream(targetHost: string, targetPort: number): Promise<Duplex> {
     const ipInt = parseIpv4OrNull(targetHost);
+    const domain = ipInt === null ? targetHost : null;
     let resolvedIp = targetHost;
     let resolvedIpInt = ipInt;
 
@@ -925,14 +987,24 @@ export class PcProxyEngine extends EventEmitter {
       }
     }
 
-    const decision = RoutingRuleMatcher.evaluate(
-      ipInt === null ? targetHost : null,
+    const rawDecision = RoutingRuleMatcher.evaluate(
+      domain,
       resolvedIpInt,
       this.rules,
       this.settings.defaultRoutingMode,
       this.settings.bypassLan,
       targetPort
     );
+
+    const rootDomain = domain ? RoutingRuleMatcher.extractRootDomain(domain) : null;
+    const decision =
+      rawDecision === RoutingRuleAction.AUTO &&
+      domain !== null &&
+      !RoutingRuleMatcher.hasMatchingRule(domain, resolvedIpInt, this.rules, targetPort) &&
+      rootDomain !== null &&
+      this.probedProxyRootDomains.has(rootDomain)
+        ? RoutingRuleAction.PROXY
+        : rawDecision;
 
     if (decision === RoutingRuleAction.DIRECT) {
       const stream = await this.openDirectStream(targetHost, targetPort);
@@ -961,10 +1033,10 @@ export class PcProxyEngine extends EventEmitter {
 
     // Step 1: Test local reachability first
     try {
-      const localStream = await this.openDirectStream(targetHost, targetPort);
       if (LocalProbeEvaluator.isHttpPort(targetPort)) {
-        // Basic TCP check passed for HTTP; record as locally reachable
+        await this.probeHttpReachable(targetHost, targetPort);
       }
+      const localStream = await this.openDirectStream(targetHost, targetPort, 2500);
       this.probeCache.set(cacheKey, 'LOCAL_DIRECT');
       this.recordRoute(targetHost, resolvedIp, targetPort, RouteOutcome.AUTO_LOCAL);
       this.autoRuleUpdates.push({
@@ -984,6 +1056,9 @@ export class PcProxyEngine extends EventEmitter {
       try {
         const remoteStream = await this.openUpstreamProxyStream(targetHost, targetPort);
         this.probeCache.set(cacheKey, 'REMOTE_PROXY');
+        if (rootDomain) {
+          this.probedProxyRootDomains.add(rootDomain);
+        }
         this.recordRoute(targetHost, resolvedIp, targetPort, RouteOutcome.AUTO_PROXY);
         this.autoRuleUpdates.push({
           pattern: cacheKey,
@@ -994,7 +1069,7 @@ export class PcProxyEngine extends EventEmitter {
         this.addLog(
           LogLevel.PROTOCOL,
           '分流探测',
-          `首次连接 ${cacheKey} -> ${reason}，已锁定为强制远程转发`
+          `首次连接 ${cacheKey} -> ${reason}，已锁定为强制远程转发（再次访问不再重测）`
         );
         return remoteStream;
       } catch (remoteErr) {

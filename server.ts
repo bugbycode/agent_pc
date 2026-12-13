@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { encodeFrame, FrameType } from './src/proxy/bugByCodeCodec.js';
 import { LocalProbeEvaluator } from './src/proxy/routingEngine.js';
 import { pcProxyEngine } from './src/pc/pcProxyEngine.js';
+import { pcConfigStore, type PersistedNetRelayConfig } from './src/pc/pcConfigStore.js';
 import type { ProxyServerProfile, ProxySettings, RoutingRule } from './src/model/proxyModels.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -325,7 +326,7 @@ async function probeTargetReachability(target: string, port: number): Promise<{
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '5mb' }));
+  app.use(express.json({ limit: '25mb' }));
 
   app.post('/api/handshake', async (req, res) => {
     const body = (req.body ?? {}) as HandshakeBody;
@@ -448,6 +449,31 @@ async function startServer() {
   app.post('/api/tunnel/clear-logs', (_req, res) => {
     pcProxyEngine.clearLogs();
     res.json({ ok: true });
+  });
+
+  app.get('/api/config', async (_req, res) => {
+    try {
+      const result = await pcConfigStore.readConfig();
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : '读取持久化配置失败',
+      });
+    }
+  });
+
+  app.put('/api/config', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Partial<PersistedNetRelayConfig>;
+      await pcConfigStore.writeConfig(body);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : '写入持久化配置失败',
+      });
+    }
   });
 
   app.get('/api/health', (_req, res) => {

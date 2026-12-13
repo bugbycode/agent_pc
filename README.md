@@ -27,16 +27,30 @@ npm run dev
 
 ## 跨平台桌面端编译与安装包构建
 
-安装桌面运行时与打包工具（首次打包时执行，或直接通过 `npm run dist:*` 自动拉取）：
+安装依赖后，安装桌面运行时与打包工具（请使用官方 `npm`，勿用 `cnpm`；如在国内网络环境建议先配置 `ELECTRON_MIRROR`）：
+
+- **Windows CMD**：
+  ```cmd
+  set ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/
+  npm install
+  npm install --no-save electron electron-builder
+  ```
+- **Windows PowerShell**：
+  ```powershell
+  $env:ELECTRON_MIRROR="https://npmmirror.com/mirrors/electron/"
+  npm install
+  npm install --no-save electron electron-builder
+  ```
+- **macOS / Linux**：
+  ```bash
+  export ELECTRON_MIRROR="https://npmmirror.com/mirrors/electron/"
+  npm install
+  npm install --no-save electron electron-builder
+  ```
+
+编译前后端并启动桌面预览（命令内会自动执行 `npm run build:pc`）：
 
 ```bash
-npm install --no-save electron electron-builder
-```
-
-构建前后端产物并用 Electron 运行预览：
-
-```bash
-npm run build:pc
 npm run electron:dev
 ```
 
