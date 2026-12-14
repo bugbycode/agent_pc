@@ -1,6 +1,20 @@
 import React, { useMemo, useState } from 'react';
-import { ChevronsDown, ChevronsUp, Server, Settings2, Terminal, Trash2 } from 'lucide-react';
-import { LogLevel, ProxyLogEntry } from '../model/proxyModels';
+import {
+  ChevronsDown,
+  ChevronsUp,
+  Search,
+  Server,
+  Settings2,
+  Terminal,
+  Trash2,
+  X,
+} from 'lucide-react';
+import {
+  LogLevel,
+  ProxyLogEntry,
+  ROUTE_OUTCOME_META,
+  RouteOutcome,
+} from '../model/proxyModels';
 import { ProxyUiState } from '../hooks/useProxyViewModel';
 import { useVerticalDragScroll } from '../hooks/useVerticalDragScroll';
 import { formatTimeWithMs, ToggleSwitch } from '../components/ProxyComponents';
@@ -16,15 +30,28 @@ interface LogsAndSettingsScreenProps {
 
 enum LogFilter {
   ALL = 'ALL',
+  CONNECTIONS = 'CONNECTIONS',
   PROTOCOL = 'PROTOCOL',
   ALERTS = 'ALERTS',
 }
 
 const LOG_FILTER_LABELS: Record<LogFilter, string> = {
   [LogFilter.ALL]: '全部',
-  [LogFilter.PROTOCOL]: '协议',
+  [LogFilter.CONNECTIONS]: '连接/分流/断开',
+  [LogFilter.PROTOCOL]: '协议/DNS',
   [LogFilter.ALERTS]: '警告/错误',
 };
+
+const CONNECTION_LOG_TAGS = new Set<string>([
+  '分流',
+  '分流探测',
+  '断开',
+  'TCP',
+  'TUN',
+  'SOCKS5',
+  'HTTP',
+  ...Object.values(RouteOutcome).map((outcome) => ROUTE_OUTCOME_META[outcome].label),
+]);
 
 export const LogsAndSettingsScreen: React.FC<LogsAndSettingsScreenProps> = ({
   state,
@@ -100,16 +127,38 @@ interface LogsPaneProps {
 
 const LogsPane: React.FC<LogsPaneProps> = ({ logs, onClearLogs }) => {
   const [filter, setFilter] = useState<LogFilter>(LogFilter.ALL);
+  const [searchQuery, setSearchQuery] = useState('');
 
   const filteredLogs = useMemo(() => {
-    const base =
+    const trimmed = searchQuery.trim().toLowerCase();
+    const byCategory =
       filter === LogFilter.ALL
         ? logs
-        : filter === LogFilter.PROTOCOL
-          ? logs.filter((l) => l.level === LogLevel.PROTOCOL || l.level === LogLevel.INFO)
-          : logs.filter((l) => l.level === LogLevel.WARN || l.level === LogLevel.ERROR);
-    return [...base].reverse();
-  }, [logs, filter]);
+        : filter === LogFilter.CONNECTIONS
+          ? logs.filter((l) => CONNECTION_LOG_TAGS.has(l.tag))
+          : filter === LogFilter.PROTOCOL
+            ? logs.filter(
+                (l) =>
+                  l.level === LogLevel.PROTOCOL ||
+                  l.tag === 'DNS' ||
+                  l.tag.startsWith('mTLS') ||
+                  l.tag === 'SOCKS5' ||
+                  l.tag === 'HTTP-CONNECT' ||
+                  l.tag === 'HTTP'
+              )
+            : logs.filter((l) => l.level === LogLevel.WARN || l.level === LogLevel.ERROR);
+
+    const byQuery =
+      trimmed.length === 0
+        ? byCategory
+        : byCategory.filter(
+            (l) =>
+              l.message.toLowerCase().includes(trimmed) ||
+              l.tag.toLowerCase().includes(trimmed)
+          );
+
+    return [...byQuery].reverse();
+  }, [logs, filter, searchQuery]);
 
   const {
     scrollRef: logsScrollRef,
@@ -124,7 +173,7 @@ const LogsPane: React.FC<LogsPaneProps> = ({ logs, onClearLogs }) => {
       <div className="flex shrink-0 items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <Terminal className="h-5 w-5 text-[#22D3EE]" />
-          <h2 className="text-base font-semibold text-[#F1F5F9]">报文与握手日志</h2>
+          <h2 className="text-base font-semibold text-[#F1F5F9]">报文与连接日志</h2>
           {filteredLogs.length > 0 && (
             <span className="rounded-md bg-[#0F172A]/80 px-1.5 py-0.5 font-mono-tabular text-[11px] text-[#94A3B8]">
               {filteredLogs.length}
@@ -187,6 +236,28 @@ const LogsPane: React.FC<LogsPaneProps> = ({ logs, onClearLogs }) => {
             </button>
           );
         })}
+      </div>
+
+      <div className="relative mt-2 shrink-0">
+        <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-[#94A3B8]" />
+        <input
+          type="text"
+          value={searchQuery}
+          onChange={(e) => setSearchQuery(e.target.value)}
+          placeholder="筛选域名 / IP / #会话编号 / 关键词"
+          data-testid="logs_search_input"
+          className="w-full rounded-xl border border-[#334155] bg-[#0F172A] py-2 pr-9 pl-9 text-xs text-[#F1F5F9] placeholder-[#94A3B8]/70 outline-none transition-colors focus:border-[#22D3EE]"
+        />
+        {searchQuery.length > 0 && (
+          <button
+            type="button"
+            onClick={() => setSearchQuery('')}
+            aria-label="清除筛选"
+            className="absolute top-1/2 right-2.5 inline-flex h-6 w-6 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full text-[#94A3B8] transition-colors hover:bg-[#1E293B] hover:text-[#F1F5F9]"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        )}
       </div>
 
       <div className="my-2.5 h-px w-full shrink-0 bg-[#334155]/35" />

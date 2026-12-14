@@ -6,6 +6,7 @@ import { Duplex } from 'node:stream';
 import {
   ConnectionStatus,
   DEFAULT_PROXY_SETTINGS,
+  DEFAULT_ROUTING_MODE_META,
   DefaultRoutingMode,
   INITIAL_TRAFFIC_SNAPSHOT,
   LogLevel,
@@ -34,9 +35,21 @@ import { disableOsSystemProxy, enableOsSystemProxy } from './systemProxy.js';
 
 const LOCAL_PROXY_HOST = '127.0.0.1';
 const LOCAL_PROXY_PORT = 10808;
-const MAX_LOGS = 500;
+const MAX_LOGS = 2000;
 const MAX_ROUTE_RECORDS = 120;
 const MAX_REPLAY_BUFFER_BYTES = 32 * 1024;
+
+function formatByteCount(bytes: number): string {
+  if (bytes < 1024) return `${bytes}B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)}MB`;
+}
+
+function formatElapsedMs(ms: number): string {
+  if (ms < 1000) return `${ms}ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(2)}s`;
+  return `${Math.floor(ms / 60_000)}m${Math.floor((ms % 60_000) / 1000)}s`;
+}
 
 export interface AutoRuleUpdate {
   pattern: string;
@@ -51,6 +64,7 @@ interface RoutedStreamResult {
   targetLabel: string;
   cacheKey: string;
   resolvedIp: string;
+  routeReason: string;
   canAutoFailoverOnReset: boolean;
 }
 
@@ -62,6 +76,7 @@ class MtlsMuxChannel {
     { resolve: (ok: boolean) => void; timer: NodeJS.Timeout }
   >();
   private activeStreams = new Map<string, MtlsVirtualStream>();
+  private streamTargets = new Map<string, string>();
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private lastWriteMs = Date.now();
   private lastReadMs = Date.now();
@@ -172,6 +187,13 @@ class MtlsMuxChannel {
 
     try {
       return await this.connectPromise;
+    } catch (err) {
+      this.onLog(
+        LogLevel.ERROR,
+        'mTLS',
+        `mTLS 握手/建连失败 -> ${endpoint}: ${err instanceof Error ? err.message : String(err)}`
+      );
+      throw err;
     } finally {
       this.connectPromise = null;
     }
@@ -220,6 +242,12 @@ class MtlsMuxChannel {
       try {
         const frame = decodeFrameBytes(rawFrame);
         if (frame.type === FrameType.CONNECTION_SUCCESS) {
+          const target = this.streamTargets.get(frame.token) ?? '未知目标';
+          this.onLog(
+            LogLevel.PROTOCOL,
+            'mTLS-RX',
+            `收到 CONNECTION_SUCCESS -> ${target} (${frame.token.slice(0, 8)})`
+          );
           const pending = this.pendingConnects.get(frame.token);
           if (pending) {
             clearTimeout(pending.timer);
@@ -227,10 +255,12 @@ class MtlsMuxChannel {
             pending.resolve(true);
           }
         } else if (frame.type === FrameType.CONNECTION_ERROR) {
+          const target = this.streamTargets.get(frame.token) ?? '未知目标';
+          this.streamTargets.delete(frame.token);
           this.onLog(
             LogLevel.WARN,
             'mTLS-RX',
-            `服务端拒绝目标建连 (${frame.token.slice(0, 8)})`
+            `服务端拒绝目标建连 -> ${target} (${frame.token.slice(0, 8)})`
           );
           const pending = this.pendingConnects.get(frame.token);
           if (pending) {
@@ -253,6 +283,13 @@ class MtlsMuxChannel {
             );
           }
         } else if (frame.type === FrameType.CLOSE_CONNECTION) {
+          const target = this.streamTargets.get(frame.token) ?? '未知目标';
+          this.streamTargets.delete(frame.token);
+          this.onLog(
+            LogLevel.PROTOCOL,
+            'mTLS-RX',
+            `收到服务端 CLOSE_CONNECTION -> ${target} (${frame.token.slice(0, 8)})`
+          );
           const pending = this.pendingConnects.get(frame.token);
           if (pending) {
             clearTimeout(pending.timer);
@@ -277,12 +314,33 @@ class MtlsMuxChannel {
     }
   }
 
+  private removeStream(token: string, sendClose: boolean) {
+    const target = this.streamTargets.get(token);
+    this.streamTargets.delete(token);
+    const pending = this.pendingConnects.get(token);
+    if (pending) {
+      clearTimeout(pending.timer);
+      this.pendingConnects.delete(token);
+      pending.resolve(false);
+    }
+    const existed = this.activeStreams.delete(token);
+    if (sendClose && existed && !this.closed && this.socket && !this.socket.destroyed) {
+      this.onLog(
+        LogLevel.PROTOCOL,
+        'mTLS-TX',
+        `发送 CLOSE_CONNECTION -> ${target ?? '未知目标'} (${token.slice(0, 8)})`
+      );
+      this.sendFrame(Buffer.from(encodeFrame({ type: FrameType.CLOSE_CONNECTION, token })));
+    }
+  }
+
   async openStream(targetHost: string, targetPort: number): Promise<Duplex> {
     if (!this.socket || this.socket.destroyed) {
       await this.connect();
     }
 
     const token = generateTokenHex();
+    const targetLabel = `${targetHost}:${targetPort}`;
     const stream = new MtlsVirtualStream(
       (chunk) => {
         this.sendFrame(
@@ -296,50 +354,59 @@ class MtlsMuxChannel {
         );
       },
       () => {
-        this.activeStreams.delete(token);
-        this.sendFrame(Buffer.from(encodeFrame({ type: FrameType.CLOSE_CONNECTION, token })));
+        this.removeStream(token, true);
       }
     );
 
+    this.streamTargets.set(token, targetLabel);
     this.activeStreams.set(token, stream);
 
-    const ok = await new Promise<boolean>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pendingConnects.delete(token);
-        this.activeStreams.delete(token);
-        reject(new Error(`目标连接 ${targetHost}:${targetPort} 建连超时`));
-      }, 10000);
+    try {
+      const ok = await new Promise<boolean>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          this.pendingConnects.delete(token);
+          reject(new Error(`目标连接 ${targetHost}:${targetPort} 建连超时`));
+        }, 10000);
 
-      this.pendingConnects.set(token, { resolve, timer });
-      const sent = this.sendFrame(
-        Buffer.from(
-          encodeFrame({
-            type: FrameType.CONNECTION,
-            token,
-            targetHost,
-            targetPort,
-          })
-        )
-      );
-      if (!sent) {
-        clearTimeout(timer);
-        this.pendingConnects.delete(token);
-        this.activeStreams.delete(token);
-        reject(new Error('发送 mTLS CONNECTION 报文失败'));
-      } else {
-        this.onLog(
-          LogLevel.PROTOCOL,
-          'mTLS-TX',
-          `发送 CONNECTION -> ${targetHost}:${targetPort} (${token.slice(0, 8)})`
+        this.pendingConnects.set(token, { resolve, timer });
+        const sent = this.sendFrame(
+          Buffer.from(
+            encodeFrame({
+              type: FrameType.CONNECTION,
+              token,
+              targetHost,
+              targetPort,
+            })
+          )
         );
-      }
-    });
+        if (!sent) {
+          clearTimeout(timer);
+          this.pendingConnects.delete(token);
+          reject(new Error('发送 mTLS CONNECTION 报文失败'));
+        } else {
+          this.onLog(
+            LogLevel.PROTOCOL,
+            'mTLS-TX',
+            `发送 CONNECTION -> ${targetHost}:${targetPort} (${token.slice(0, 8)})`
+          );
+        }
+      });
 
-    if (!ok) {
-      this.activeStreams.delete(token);
-      throw new Error(`服务端返回 CONNECTION_ERROR (${targetHost}:${targetPort})`);
+      if (!ok) {
+        throw new Error(`服务端返回 CONNECTION_ERROR (${targetHost}:${targetPort})`);
+      }
+      return stream;
+    } catch (err) {
+      this.removeStream(token, true);
+      this.onLog(
+        LogLevel.WARN,
+        'mTLS',
+        `目标流建连超时或异常 -> ${targetHost}:${targetPort} (${token.slice(0, 8)}): ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+      throw err;
     }
-    return stream;
   }
 
   closeAll(reason: string) {
@@ -358,6 +425,7 @@ class MtlsMuxChannel {
       stream.closeFromRemote();
     }
     this.activeStreams.clear();
+    this.streamTargets.clear();
     if (this.socket && !this.socket.destroyed) {
       this.socket.destroy();
     }
@@ -369,6 +437,7 @@ class MtlsMuxChannel {
 
 class MtlsVirtualStream extends Duplex {
   private remoteClosed = false;
+  private localClosed = false;
 
   constructor(
     private readonly onOutbound: (chunk: Buffer) => void,
@@ -380,7 +449,7 @@ class MtlsVirtualStream extends Duplex {
   _read() {}
 
   _write(chunk: Buffer, _encoding: BufferEncoding, callback: (error?: Error | null) => void) {
-    if (this.remoteClosed) {
+    if (this.remoteClosed || this.localClosed) {
       callback(new Error('Stream closed'));
       return;
     }
@@ -389,10 +458,19 @@ class MtlsVirtualStream extends Duplex {
   }
 
   _final(callback: (error?: Error | null) => void) {
-    if (!this.remoteClosed) {
+    if (!this.remoteClosed && !this.localClosed) {
+      this.localClosed = true;
       this.onLocalClose();
     }
     callback();
+  }
+
+  _destroy(error: Error | null, callback: (error?: Error | null) => void) {
+    if (!this.remoteClosed && !this.localClosed) {
+      this.localClosed = true;
+      this.onLocalClose();
+    }
+    callback(error);
   }
 
   closeFromRemote() {
@@ -406,8 +484,10 @@ class MtlsVirtualStream extends Duplex {
 async function openUpstreamSocks5(
   profile: ProxyServerProfile,
   targetHost: string,
-  targetPort: number
+  targetPort: number,
+  onLog: (level: LogLevel, tag: string, msg: string) => void
 ): Promise<net.Socket> {
+  const endpoint = `${profile.host}:${profile.port}`;
   return new Promise((resolve, reject) => {
     const socket = net.createConnection({ host: profile.host, port: profile.port });
     const hasCreds = profile.username.trim().length > 0;
@@ -418,6 +498,11 @@ async function openUpstreamSocks5(
     const fail = (err: Error) => {
       if (settled) return;
       settled = true;
+      onLog(
+        LogLevel.WARN,
+        'SOCKS5',
+        `隧道建连失败 -> ${targetHost}:${targetPort} (节点 ${endpoint}): ${err.message}`
+      );
       socket.destroy();
       reject(err);
     };
@@ -488,6 +573,11 @@ async function openUpstreamSocks5(
         settled = true;
         socket.setTimeout(0);
         if (leftover.length > 0) socket.unshift(leftover);
+        onLog(
+          LogLevel.PROTOCOL,
+          'SOCKS5',
+          `隧道建连成功 -> ${targetHost}:${targetPort} (节点 ${endpoint})`
+        );
         resolve(socket);
       }
     };
@@ -499,8 +589,10 @@ async function openUpstreamSocks5(
 async function openUpstreamHttpConnect(
   profile: ProxyServerProfile,
   targetHost: string,
-  targetPort: number
+  targetPort: number,
+  onLog: (level: LogLevel, tag: string, msg: string) => void
 ): Promise<net.Socket> {
+  const endpoint = `${profile.host}:${profile.port}`;
   return new Promise((resolve, reject) => {
     const socket = net.createConnection({ host: profile.host, port: profile.port });
     let headerBuf = Buffer.alloc(0);
@@ -509,6 +601,11 @@ async function openUpstreamHttpConnect(
     const fail = (err: Error) => {
       if (settled) return;
       settled = true;
+      onLog(
+        LogLevel.WARN,
+        'HTTP-CONNECT',
+        `隧道建连失败 -> ${targetHost}:${targetPort} (节点 ${endpoint}): ${err.message}`
+      );
       socket.destroy();
       reject(err);
     };
@@ -549,6 +646,11 @@ async function openUpstreamHttpConnect(
       settled = true;
       socket.setTimeout(0);
       if (leftover.length > 0) socket.unshift(leftover);
+      onLog(
+        LogLevel.PROTOCOL,
+        'HTTP-CONNECT',
+        `隧道建连成功 -> ${targetHost}:${targetPort} (节点 ${endpoint})`
+      );
       resolve(socket);
     };
 
@@ -573,6 +675,7 @@ export class PcProxyEngine extends EventEmitter {
   private pendingInheritedProxyKeys = new Set<string>();
 
   private logSeq = 0;
+  private sessionIdSeq = 0;
   private bytesUp = 0;
   private bytesDown = 0;
   private lastSampleUp = 0;
@@ -580,6 +683,7 @@ export class PcProxyEngine extends EventEmitter {
   private lastSampleTimeMs = Date.now();
   private rateTimer: NodeJS.Timeout | null = null;
   private activeSockets = new Set<net.Socket>();
+  private activeSessionClosers = new Set<(reason: string, isError: boolean) => void>();
 
   getStatusSnapshot() {
     return {
@@ -906,8 +1010,11 @@ export class PcProxyEngine extends EventEmitter {
           return;
         }
 
+        const sessionId = ++this.sessionIdSeq;
+        const srcPort = clientSocket.remotePort ?? 0;
+
         try {
-          const routed = await this.openRoutedUpstream(targetHost, targetPort);
+          const routed = await this.openRoutedUpstream(sessionId, srcPort, targetHost, targetPort);
           clientSocket.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
           const connLabel =
             routed.resolvedIp && routed.resolvedIp !== targetHost
@@ -916,9 +1023,11 @@ export class PcProxyEngine extends EventEmitter {
           this.addLog(
             LogLevel.PROTOCOL,
             ROUTE_OUTCOME_META[routed.outcome].label,
-            `建立连接 -> ${connLabel}:${targetPort}`
+            `#${sessionId} 建立连接 -> ${connLabel}:${targetPort} [源端口:${srcPort}] | 依据: ${routed.routeReason}`
           );
           this.pipeStreams(
+            sessionId,
+            srcPort,
             clientSocket,
             routed,
             targetHost,
@@ -929,7 +1038,9 @@ export class PcProxyEngine extends EventEmitter {
           this.addLog(
             LogLevel.WARN,
             'SOCKS5',
-            `连接 ${targetHost}:${targetPort} 失败: ${err instanceof Error ? err.message : String(err)}`
+            `#${sessionId} 连接 ${targetHost}:${targetPort} [源端口:${srcPort}] 失败: ${
+              err instanceof Error ? err.message : String(err)
+            }`
           );
           clientSocket.end(Buffer.from([0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
         }
@@ -959,13 +1070,16 @@ export class PcProxyEngine extends EventEmitter {
         return;
       }
 
+      const sessionId = ++this.sessionIdSeq;
+      const srcPort = clientSocket.remotePort ?? 0;
+
       if (method.toUpperCase() === 'CONNECT') {
         const lastColon = rawTarget.lastIndexOf(':');
         const targetHost = lastColon > 0 ? rawTarget.slice(0, lastColon) : rawTarget;
         const targetPort = lastColon > 0 ? Number(rawTarget.slice(lastColon + 1)) || 443 : 443;
 
         try {
-          const routed = await this.openRoutedUpstream(targetHost, targetPort);
+          const routed = await this.openRoutedUpstream(sessionId, srcPort, targetHost, targetPort);
           clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
           const connLabel =
             routed.resolvedIp && routed.resolvedIp !== targetHost
@@ -974,9 +1088,11 @@ export class PcProxyEngine extends EventEmitter {
           this.addLog(
             LogLevel.PROTOCOL,
             ROUTE_OUTCOME_META[routed.outcome].label,
-            `建立连接 -> ${connLabel}:${targetPort}`
+            `#${sessionId} 建立连接 -> ${connLabel}:${targetPort} [源端口:${srcPort}] | 依据: ${routed.routeReason}`
           );
           this.pipeStreams(
+            sessionId,
+            srcPort,
             clientSocket,
             routed,
             targetHost,
@@ -987,7 +1103,9 @@ export class PcProxyEngine extends EventEmitter {
           this.addLog(
             LogLevel.WARN,
             'HTTP',
-            `CONNECT ${targetHost}:${targetPort} 失败: ${err instanceof Error ? err.message : String(err)}`
+            `#${sessionId} CONNECT ${targetHost}:${targetPort} [源端口:${srcPort}] 失败: ${
+              err instanceof Error ? err.message : String(err)
+            }`
           );
           clientSocket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
         }
@@ -996,7 +1114,7 @@ export class PcProxyEngine extends EventEmitter {
           const parsedUrl = new URL(rawTarget);
           const targetHost = parsedUrl.hostname;
           const targetPort = Number(parsedUrl.port) || (parsedUrl.protocol === 'https:' ? 443 : 80);
-          const routed = await this.openRoutedUpstream(targetHost, targetPort);
+          const routed = await this.openRoutedUpstream(sessionId, srcPort, targetHost, targetPort);
           const connLabel =
             routed.resolvedIp && routed.resolvedIp !== targetHost
               ? `${routed.targetLabel} (${routed.resolvedIp})`
@@ -1004,19 +1122,29 @@ export class PcProxyEngine extends EventEmitter {
           this.addLog(
             LogLevel.PROTOCOL,
             ROUTE_OUTCOME_META[routed.outcome].label,
-            `建立连接 -> ${connLabel}:${targetPort}`
+            `#${sessionId} 建立连接 -> ${connLabel}:${targetPort} [源端口:${srcPort}] | 依据: ${routed.routeReason}`
           );
           const rewrittenFirstLine = `${method} ${parsedUrl.pathname}${parsedUrl.search} HTTP/1.1`;
           const restHeaders = headerText.split(/\r?\n/).slice(1).join('\r\n');
           const outboundReq = Buffer.from(`${rewrittenFirstLine}\r\n${restHeaders}\r\n\r\n`, 'latin1');
           const initialPayload =
             leftover.length > 0 ? Buffer.concat([outboundReq, leftover]) : outboundReq;
-          this.pipeStreams(clientSocket, routed, targetHost, targetPort, initialPayload);
+          this.pipeStreams(
+            sessionId,
+            srcPort,
+            clientSocket,
+            routed,
+            targetHost,
+            targetPort,
+            initialPayload
+          );
         } catch (err) {
           this.addLog(
             LogLevel.WARN,
             'HTTP',
-            `请求 ${rawTarget} 失败: ${err instanceof Error ? err.message : String(err)}`
+            `#${sessionId} 请求 ${rawTarget} [源端口:${srcPort}] 失败: ${
+              err instanceof Error ? err.message : String(err)
+            }`
           );
           clientSocket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
         }
@@ -1028,6 +1156,8 @@ export class PcProxyEngine extends EventEmitter {
   }
 
   private pipeStreams(
+    sessionId: number,
+    srcPort: number,
     client: net.Socket,
     routed: RoutedStreamResult,
     targetHost: string,
@@ -1039,10 +1169,19 @@ export class PcProxyEngine extends EventEmitter {
       totalConnectionsHandled: this.traffic.totalConnectionsHandled + 1,
     };
 
+    const startedAtMs = Date.now();
+    const connLabel =
+      routed.resolvedIp && routed.resolvedIp !== targetHost
+        ? `${routed.targetLabel} (${routed.resolvedIp})`
+        : routed.targetLabel;
+
     let activeUpstream: Duplex = routed.stream;
+    let currentOutcomeLabel = ROUTE_OUTCOME_META[routed.outcome].label;
     let allowFailover = routed.canAutoFailoverOnReset;
     let upstreamBytesRead = 0;
     let clientBytesSent = 0;
+    let sessionBytesUp = 0;
+    let sessionBytesDown = 0;
     let clientEnded = false;
     let closed = false;
     let failoverInProgress = false;
@@ -1070,23 +1209,33 @@ export class PcProxyEngine extends EventEmitter {
       recordReplayChunk(chunk);
       this.bytesUp += chunk.length;
       clientBytesSent += chunk.length;
+      sessionBytesUp += chunk.length;
       if (!activeUpstream.destroyed) {
         activeUpstream.write(chunk);
       }
     };
 
-    const closeAll = () => {
+    const closeAll = (reason = '会话结束', isError = false) => {
       if (closed) return;
       closed = true;
+      this.activeSessionClosers.delete(closeAll);
+      const elapsedMs = Math.max(0, Date.now() - startedAtMs);
+      this.addLog(
+        isError ? LogLevel.WARN : LogLevel.PROTOCOL,
+        '断开',
+        `#${sessionId} 断开连接 <- ${connLabel}:${targetPort} [源端口:${srcPort}] | 方式: ${currentOutcomeLabel} | 原因: ${reason} | 耗时 ${formatElapsedMs(elapsedMs)} | ↑${formatByteCount(sessionBytesUp)} ↓${formatByteCount(sessionBytesDown)}`
+      );
       if (!client.destroyed) client.destroy();
       if (!activeUpstream.destroyed) activeUpstream.destroy();
     };
+    this.activeSessionClosers.add(closeAll);
 
     const attachUpstream = (stream: Duplex) => {
       let handled = false;
 
       const onData = (chunk: Buffer) => {
         upstreamBytesRead += chunk.length;
+        sessionBytesDown += chunk.length;
         this.bytesDown += chunk.length;
         if (!client.destroyed) client.write(chunk);
       };
@@ -1133,7 +1282,7 @@ export class PcProxyEngine extends EventEmitter {
             this.addLog(
               LogLevel.PROTOCOL,
               '分流探测',
-              `本地连接被重置 (${resetDetail}) -> ${routed.cacheKey} 判定本地不可达，已锁定强制远程转发`
+              `#${sessionId} 本地连接被重置 (${resetDetail}) -> ${routed.cacheKey} 判定本地不可达，已锁定强制远程转发`
             );
             this.autoRuleUpdates.push({
               pattern: routed.cacheKey,
@@ -1144,9 +1293,11 @@ export class PcProxyEngine extends EventEmitter {
 
             if (!replayOverflowed) {
               activeUpstream = remoteStream;
+              currentOutcomeLabel = ROUTE_OUTCOME_META[RouteOutcome.AUTO_PROXY].label;
               attachUpstream(remoteStream);
               for (const chunk of initialClientChunks) {
                 this.bytesUp += chunk.length;
+                sessionBytesUp += chunk.length;
                 if (!remoteStream.destroyed) remoteStream.write(chunk);
               }
               initialClientChunks.length = 0;
@@ -1157,13 +1308,20 @@ export class PcProxyEngine extends EventEmitter {
                 targetPort,
                 RouteOutcome.AUTO_PROXY
               );
+              this.addLog(
+                LogLevel.PROTOCOL,
+                currentOutcomeLabel,
+                `#${sessionId} 切换远程重连 -> ${connLabel}:${targetPort} | 原因: 本地连接被重置，已自动转远程转发`
+              );
               if (!client.destroyed) client.resume();
               return;
             }
             if (!remoteStream.destroyed) remoteStream.destroy();
-            closeAll();
+            closeAll('重放缓冲溢出，连接关闭', true);
             return;
           } catch (remoteErr) {
+            const remoteMsg =
+              remoteErr instanceof Error ? remoteErr.message : String(remoteErr);
             this.autoRuleUpdates.push({
               pattern: routed.cacheKey,
               action: RoutingRuleAction.AUTO,
@@ -1173,16 +1331,18 @@ export class PcProxyEngine extends EventEmitter {
             this.addLog(
               LogLevel.WARN,
               '分流探测',
-              `本地连接被重置且服务端暂不可达 (${routed.cacheKey}): ${
-                remoteErr instanceof Error ? remoteErr.message : String(remoteErr)
-              }`
+              `#${sessionId} 本地连接被重置且服务端暂不可达 (${routed.cacheKey}): ${remoteMsg}`
             );
-            closeAll();
+            closeAll(`切换远程重连失败: ${remoteMsg}`, true);
             return;
           }
         }
 
-        closeAll();
+        if (failure instanceof Error) {
+          closeAll(`连接异常断开: ${failure.message}`, true);
+        } else {
+          closeAll('对端正常关闭 (Upstream FIN)', false);
+        }
       };
 
       const onError = (err: Error) => {
@@ -1206,9 +1366,18 @@ export class PcProxyEngine extends EventEmitter {
     client.on('data', sendToUpstream);
     client.on('end', () => {
       clientEnded = true;
+      closeAll('客户端主动断开 (App FIN)', false);
     });
-    client.on('error', closeAll);
-    client.on('close', closeAll);
+    client.on('error', (err) => {
+      const isReset = LocalProbeEvaluator.isConnectionResetThrowable(err);
+      closeAll(
+        isReset ? '客户端重置连接 (App RST)' : `客户端连接异常: ${err.message}`,
+        !isReset
+      );
+    });
+    client.on('close', () => {
+      closeAll(clientEnded ? '客户端主动断开 (App FIN)' : '客户端关闭连接', false);
+    });
   }
 
   private async openUpstreamProxyStream(targetHost: string, targetPort: number): Promise<Duplex> {
@@ -1224,9 +1393,13 @@ export class PcProxyEngine extends EventEmitter {
       return this.mtlsChannel.openStream(targetHost, targetPort);
     }
     if (profile.protocol === ProxyProtocol.SOCKS5) {
-      return openUpstreamSocks5(profile, targetHost, targetPort);
+      return openUpstreamSocks5(profile, targetHost, targetPort, (lvl, tag, msg) =>
+        this.addLog(lvl, tag, msg)
+      );
     }
-    return openUpstreamHttpConnect(profile, targetHost, targetPort);
+    return openUpstreamHttpConnect(profile, targetHost, targetPort, (lvl, tag, msg) =>
+      this.addLog(lvl, tag, msg)
+    );
   }
 
   private async openDirectStream(
@@ -1450,7 +1623,16 @@ export class PcProxyEngine extends EventEmitter {
     return null;
   }
 
+  private probeDecisionLabel(decision: 'LOCAL_DIRECT' | 'REMOTE_PROXY'): string {
+    const protoName = this.activeProfile
+      ? PROXY_PROTOCOL_META[this.activeProfile.protocol].displayName
+      : '远程代理';
+    return decision === 'LOCAL_DIRECT' ? '本地直连' : `远程转发 (${protoName})`;
+  }
+
   private async openRoutedUpstream(
+    sessionId: number,
+    srcPort: number,
     targetHost: string,
     targetPort: number
   ): Promise<RoutedStreamResult> {
@@ -1468,10 +1650,18 @@ export class PcProxyEngine extends EventEmitter {
           ...this.traffic,
           dnsQueriesHandled: this.traffic.dnsQueriesHandled + 1,
         };
+        this.addLog(LogLevel.PROTOCOL, 'DNS', `解析 ${targetHost} -> ${res.address} (系统原生DNS)`);
       } catch {
-        // Let remote proxy resolve if local DNS fails
+        this.addLog(
+          LogLevel.INFO,
+          'DNS',
+          `本地 DNS 未返回 ${targetHost} 记录 -> 交由分流/远程代理继续处理`
+        );
       }
     }
+
+    const displayTarget =
+      resolvedIp && resolvedIp !== targetHost ? `${targetHost} (${resolvedIp})` : targetHost;
 
     const rawDecision = RoutingRuleMatcher.evaluate(
       domain,
@@ -1499,8 +1689,19 @@ export class PcProxyEngine extends EventEmitter {
       this.settings.defaultRoutingMode === DefaultRoutingMode.AUTO_PROBE_LOCAL_FIRST &&
       !hasLockedOrManualRule;
     const cacheKey = RoutingRuleMatcher.normalizePattern(`${targetHost}:${targetPort}`);
+    const protoName = this.activeProfile
+      ? PROXY_PROTOCOL_META[this.activeProfile.protocol].displayName
+      : '远程代理';
 
     if (decision === RoutingRuleAction.DIRECT) {
+      const reason = bestRule
+        ? `命中${bestRule.autoDetected ? '自动' : '手动'}规则 [${bestRule.pattern}] · 免探测本地直连`
+        : `默认策略 (${DEFAULT_ROUTING_MODE_META[this.settings.defaultRoutingMode].label}) · 免探测本地直连`;
+      this.addLog(
+        LogLevel.PROTOCOL,
+        '分流',
+        `#${sessionId} 免探测连接 -> ${displayTarget}:${targetPort} [源端口:${srcPort}] | ${reason}`
+      );
       const stream = await this.openDirectStream(targetHost, targetPort);
       this.recordRoute(targetHost, resolvedIp, targetPort, RouteOutcome.RULE_DIRECT);
       return {
@@ -1509,11 +1710,23 @@ export class PcProxyEngine extends EventEmitter {
         targetLabel: targetHost,
         cacheKey,
         resolvedIp,
+        routeReason: reason,
         canAutoFailoverOnReset: allowAutoResetFailover && bestRule?.autoDetected === true,
       };
     }
 
     if (decision === RoutingRuleAction.PROXY) {
+      const reason =
+        inheritedRootDomain !== null
+          ? `同主域名(${inheritedRootDomain})免探测 · 自动走远程转发 (${protoName})`
+          : bestRule
+            ? `命中${bestRule.autoDetected ? '自动锁定' : '手动'}规则 [${bestRule.pattern}] · 免探测远程转发 (${protoName})`
+            : `默认策略 (${DEFAULT_ROUTING_MODE_META[this.settings.defaultRoutingMode].label}) · 免探测远程转发 (${protoName})`;
+      this.addLog(
+        LogLevel.PROTOCOL,
+        '分流',
+        `#${sessionId} 免探测连接 -> ${displayTarget}:${targetPort} [源端口:${srcPort}] | ${reason}`
+      );
       if (inheritedRootDomain !== null) {
         this.persistInheritedProxyRuleIfNeeded(targetHost, targetPort, inheritedRootDomain);
       }
@@ -1525,11 +1738,15 @@ export class PcProxyEngine extends EventEmitter {
         targetLabel: targetHost,
         cacheKey,
         resolvedIp,
+        routeReason: reason,
         canAutoFailoverOnReset: false,
       };
     }
 
-    const { stream, outcome } = await this.openWithAutoProbe(
+    const { stream, outcome, routeReason } = await this.openWithAutoProbe(
+      sessionId,
+      srcPort,
+      displayTarget,
       domain,
       targetHost,
       resolvedIp,
@@ -1544,11 +1761,15 @@ export class PcProxyEngine extends EventEmitter {
       targetLabel: targetHost,
       cacheKey,
       resolvedIp,
+      routeReason,
       canAutoFailoverOnReset: outcome === RouteOutcome.AUTO_LOCAL,
     };
   }
 
   private async openWithAutoProbe(
+    sessionId: number,
+    srcPort: number,
+    displayTarget: string,
     domain: string | null,
     targetHost: string,
     resolvedIp: string,
@@ -1556,31 +1777,79 @@ export class PcProxyEngine extends EventEmitter {
     targetPort: number,
     cacheKey: string,
     hasLockedOrManualRule: boolean
-  ): Promise<{ stream: Duplex; outcome: RouteOutcome }> {
+  ): Promise<{ stream: Duplex; outcome: RouteOutcome; routeReason: string }> {
+    const protoName = this.activeProfile
+      ? PROXY_PROTOCOL_META[this.activeProfile.protocol].displayName
+      : '远程代理';
+    const endpoint = this.activeProfile
+      ? `${this.activeProfile.host}:${this.activeProfile.port}`
+      : '未配置节点';
+
     const cached = this.probeCache.get(cacheKey);
     if (cached === 'LOCAL_DIRECT') {
+      this.addLog(
+        LogLevel.PROTOCOL,
+        '分流探测',
+        `#${sessionId} 非首次探测 -> ${displayTarget}:${targetPort} [源端口:${srcPort}] | 命中探测缓存 (${this.probeDecisionLabel(cached)})，免重测直接连接`
+      );
       const stream = await this.openDirectStream(targetHost, targetPort);
       this.recordRoute(targetHost, resolvedIp, targetPort, RouteOutcome.AUTO_LOCAL);
-      return { stream, outcome: RouteOutcome.AUTO_LOCAL };
+      return {
+        stream,
+        outcome: RouteOutcome.AUTO_LOCAL,
+        routeReason: '非首次探测 · 命中探测缓存 · 免探测本地直连',
+      };
     }
     if (cached === 'REMOTE_PROXY') {
+      this.addLog(
+        LogLevel.PROTOCOL,
+        '分流探测',
+        `#${sessionId} 非首次探测 -> ${displayTarget}:${targetPort} [源端口:${srcPort}] | 命中探测缓存 (${this.probeDecisionLabel(cached)})，免重测直接连接`
+      );
       const stream = await this.openUpstreamProxyStream(targetHost, targetPort);
       this.recordRoute(targetHost, resolvedIp, targetPort, RouteOutcome.AUTO_PROXY);
-      return { stream, outcome: RouteOutcome.AUTO_PROXY };
+      return {
+        stream,
+        outcome: RouteOutcome.AUTO_PROXY,
+        routeReason: '非首次探测 · 命中探测缓存 · 免探测远程转发',
+      };
     }
 
     const existingInflight = this.inflightProbes.get(cacheKey);
     if (existingInflight) {
+      this.addLog(
+        LogLevel.INFO,
+        '分流探测',
+        `#${sessionId} 非首次探测 -> ${displayTarget}:${targetPort} [源端口:${srcPort}] | 存在同目标并发探测，等待复用结果`
+      );
       const awaited = await existingInflight;
       if (awaited === 'LOCAL_DIRECT') {
+        this.addLog(
+          LogLevel.PROTOCOL,
+          '分流探测',
+          `#${sessionId} 非首次探测复用 -> ${displayTarget}:${targetPort} [源端口:${srcPort}] | 复用探测结果: ${this.probeDecisionLabel(awaited)}`
+        );
         const stream = await this.openDirectStream(targetHost, targetPort);
         this.recordRoute(targetHost, resolvedIp, targetPort, RouteOutcome.AUTO_LOCAL);
-        return { stream, outcome: RouteOutcome.AUTO_LOCAL };
+        return {
+          stream,
+          outcome: RouteOutcome.AUTO_LOCAL,
+          routeReason: '非首次探测 · 复用并发探测 · 免探测本地直连',
+        };
       }
       if (awaited === 'REMOTE_PROXY') {
+        this.addLog(
+          LogLevel.PROTOCOL,
+          '分流探测',
+          `#${sessionId} 非首次探测复用 -> ${displayTarget}:${targetPort} [源端口:${srcPort}] | 复用探测结果: ${this.probeDecisionLabel(awaited)}`
+        );
         const stream = await this.openUpstreamProxyStream(targetHost, targetPort);
         this.recordRoute(targetHost, resolvedIp, targetPort, RouteOutcome.AUTO_PROXY);
-        return { stream, outcome: RouteOutcome.AUTO_PROXY };
+        return {
+          stream,
+          outcome: RouteOutcome.AUTO_PROXY,
+          routeReason: '非首次探测 · 复用并发探测 · 免探测远程转发',
+        };
       }
     }
 
@@ -1594,19 +1863,39 @@ export class PcProxyEngine extends EventEmitter {
     const lateInheritedRoot = this.resolveInheritedRootDomain(domain, hasLockedOrManualRule);
     if (lateInheritedRoot !== null) {
       try {
+        this.addLog(
+          LogLevel.PROTOCOL,
+          '分流探测',
+          `#${sessionId} 免探测连接 -> ${displayTarget}:${targetPort} [源端口:${srcPort}] | 并发期间同主域名(${lateInheritedRoot})已锁定远程，免测走远程转发 (${protoName})`
+        );
         const stream = await this.openUpstreamProxyStream(targetHost, targetPort);
         this.probeCache.set(cacheKey, 'REMOTE_PROXY');
         resolveInflight('REMOTE_PROXY');
         this.inflightProbes.delete(cacheKey);
         this.recordRoute(targetHost, resolvedIp, targetPort, RouteOutcome.RULE_PROXY);
         this.persistInheritedProxyRuleIfNeeded(targetHost, targetPort, lateInheritedRoot);
-        return { stream, outcome: RouteOutcome.RULE_PROXY };
+        return {
+          stream,
+          outcome: RouteOutcome.RULE_PROXY,
+          routeReason: `同主域名(${lateInheritedRoot})免探测 · 自动走远程转发`,
+        };
       } catch (err) {
         resolveInflight(null);
         this.inflightProbes.delete(cacheKey);
         throw err;
       }
     }
+
+    const probeMethod = LocalProbeEvaluator.isHttpPort(targetPort)
+      ? 'HTTP HEAD'
+      : LocalProbeEvaluator.isHttpsPort(targetPort) && domain !== null
+        ? 'TLS SNI+HEAD'
+        : 'TCP 端口连通性';
+    this.addLog(
+      LogLevel.INFO,
+      '分流探测',
+      `#${sessionId} 首次连接探测 -> ${displayTarget}:${targetPort} [源端口:${srcPort}] | 开始本地可达性检测 (${probeMethod})`
+    );
 
     // Step 1: Test local reachability first (TCP + HTTP/HTTPS L7 check)
     try {
@@ -1623,17 +1912,26 @@ export class PcProxyEngine extends EventEmitter {
       this.autoRuleUpdates.push({
         pattern: cacheKey,
         action: RoutingRuleAction.DIRECT,
-        note: '首次探测: 本地可达',
+        note: `首次探测: 本地可达 (${probeMethod})`,
         updatedAtMillis: Date.now(),
       });
       this.addLog(
         LogLevel.PROTOCOL,
         '分流探测',
-        `首次连接 ${cacheKey} -> 本地可达，自动添加本地直连规则`
+        `#${sessionId} 首次探测结果 -> ${displayTarget}:${targetPort} | 本地可达 (${probeMethod})，自动添加本地直连规则`
       );
-      return { stream: localStream, outcome: RouteOutcome.AUTO_LOCAL };
+      return {
+        stream: localStream,
+        outcome: RouteOutcome.AUTO_LOCAL,
+        routeReason: `首次探测本地可达 (${probeMethod})`,
+      };
     } catch (localErr) {
       const reason = this.describeProbeException(localErr);
+      this.addLog(
+        LogLevel.INFO,
+        '分流探测',
+        `#${sessionId} 本地探测不可达 -> ${displayTarget}:${targetPort} | 原因: ${reason} -> 尝试远程节点 (${protoName} ${endpoint})`
+      );
       try {
         const remoteStream = await this.openUpstreamProxyStream(targetHost, targetPort);
         this.markRemoteProxyLocked(targetHost, cacheKey);
@@ -1649,9 +1947,13 @@ export class PcProxyEngine extends EventEmitter {
         this.addLog(
           LogLevel.PROTOCOL,
           '分流探测',
-          `首次连接 ${cacheKey} -> ${reason}，已锁定为强制远程转发（再次访问不再重测）`
+          `#${sessionId} 首次探测结果 -> ${displayTarget}:${targetPort} | ${reason}，远程建连成功并锁定为强制远程转发（再次访问不再重测）`
         );
-        return { stream: remoteStream, outcome: RouteOutcome.AUTO_PROXY };
+        return {
+          stream: remoteStream,
+          outcome: RouteOutcome.AUTO_PROXY,
+          routeReason: `首次探测本地不可达 (${reason})，切换远程转发`,
+        };
       } catch (remoteErr) {
         resolveInflight(null);
         this.inflightProbes.delete(cacheKey);
@@ -1659,7 +1961,7 @@ export class PcProxyEngine extends EventEmitter {
         this.addLog(
           LogLevel.WARN,
           '分流探测',
-          `首次连接 ${cacheKey} -> ${reason} 且服务端不可达，本次未写入规则（下次访问将重试）`
+          `#${sessionId} 首次探测失败 -> ${displayTarget}:${targetPort} | ${reason} 且服务端(${endpoint})不可达，本次未写入规则（下次访问将重试）`
         );
         throw remoteErr;
       }
@@ -1671,6 +1973,17 @@ export class PcProxyEngine extends EventEmitter {
       clearInterval(this.rateTimer);
       this.rateTimer = null;
     }
+    if (!silent && this.activeSessionClosers.size > 0) {
+      this.addLog(
+        LogLevel.INFO,
+        'ENGINE',
+        `正在停止代理引擎，清理 ${this.activeSessionClosers.size} 个活跃会话`
+      );
+    }
+    for (const closer of Array.from(this.activeSessionClosers)) {
+      closer('代理服务停止断开', false);
+    }
+    this.activeSessionClosers.clear();
     for (const sock of this.activeSockets) {
       sock.destroy();
     }

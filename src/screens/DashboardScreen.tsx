@@ -377,7 +377,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
                       >
                         [{entry.tag}]
                       </span>
-                      <span className="line-clamp-2 flex-1 font-mono-tabular text-[#F1F5F9]">
+                      <span className="line-clamp-3 flex-1 font-mono-tabular text-[#F1F5F9]">
                         {entry.message}
                       </span>
                     </div>
