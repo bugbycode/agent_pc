@@ -14,6 +14,7 @@ import {
   ProxyProtocol,
   ProxyServerProfile,
   ProxySettings,
+  ROUTE_OUTCOME_META,
   RouteOutcome,
   RouteTraceRecord,
   RoutingRule,
@@ -33,7 +34,7 @@ import { disableOsSystemProxy, enableOsSystemProxy } from './systemProxy.js';
 
 const LOCAL_PROXY_HOST = '127.0.0.1';
 const LOCAL_PROXY_PORT = 10808;
-const MAX_LOGS = 250;
+const MAX_LOGS = 500;
 const MAX_ROUTE_RECORDS = 120;
 const MAX_REPLAY_BUFFER_BYTES = 32 * 1024;
 
@@ -65,6 +66,8 @@ class MtlsMuxChannel {
   private lastWriteMs = Date.now();
   private lastReadMs = Date.now();
   private closed = false;
+  private hasConnectedOnce = false;
+  private connectPromise: Promise<{ tlsProtocol: string | null }> | null = null;
 
   constructor(
     private readonly profile: ProxyServerProfile,
@@ -75,71 +78,103 @@ class MtlsMuxChannel {
     if (this.socket && !this.socket.destroyed) {
       return { tlsProtocol: this.socket.getProtocol() };
     }
-    if (!this.profile.clientCertBase64) {
-      throw new Error('请先导入客户端证书 (.p12 / .pfx / .bks)');
+    if (this.connectPromise) {
+      return this.connectPromise;
     }
 
-    const pfx = Buffer.from(this.profile.clientCertBase64, 'base64');
-    if (pfx.length >= 4) {
-      const bksVersion = pfx.readUInt32BE(0);
-      if ((bksVersion === 1 || bksVersion === 2) && pfx[0] !== 0x30) {
-        throw new Error(
-          'PC 桌面端基于 OpenSSL，不支持直接加载 Android .bks 证书，请在节点配置中改用 PKCS12 (.p12 / .pfx) 客户端证书'
-        );
+    const endpoint = `${this.profile.host}:${this.profile.port}`;
+    const isReconnect = this.hasConnectedOnce;
+    if (isReconnect) {
+      this.onLog(LogLevel.INFO, 'mTLS', `检测到复用通道已断开，正在重连 -> ${endpoint}`);
+    }
+
+    this.connectPromise = (async () => {
+      if (!this.profile.clientCertBase64) {
+        throw new Error('请先导入客户端证书 (.p12 / .pfx / .bks)');
       }
-    }
-    const options: tls.ConnectionOptions = {
-      host: this.profile.host,
-      port: this.profile.port,
-      pfx,
-      passphrase: this.profile.clientCertPassword,
-      rejectUnauthorized: !this.profile.trustAllServerCerts,
-      servername: net.isIP(this.profile.host) ? undefined : this.profile.host,
-    };
-    if (this.profile.caCertBase64 && !this.profile.trustAllServerCerts) {
-      options.ca = Buffer.from(this.profile.caCertBase64, 'base64');
-    }
 
-    return new Promise((resolve, reject) => {
-      let settled = false;
-      const sock = tls.connect(options, () => {
-        if (settled) return;
-        settled = true;
-        sock.setTimeout(0);
-        sock.setKeepAlive(true);
-        this.socket = sock;
-        this.closed = false;
-        this.lastWriteMs = Date.now();
-        this.lastReadMs = Date.now();
-        this.sendFrame(Buffer.from(encodeFrame({ type: FrameType.HEARTBEAT })));
-        this.startHeartbeat();
-        resolve({ tlsProtocol: sock.getProtocol() });
-      });
+      const pfx = Buffer.from(this.profile.clientCertBase64, 'base64');
+      if (pfx.length >= 4) {
+        const bksVersion = pfx.readUInt32BE(0);
+        if ((bksVersion === 1 || bksVersion === 2) && pfx[0] !== 0x30) {
+          throw new Error(
+            'PC 桌面端基于 OpenSSL，不支持直接加载 Android .bks 证书，请在节点配置中改用 PKCS12 (.p12 / .pfx) 客户端证书'
+          );
+        }
+      }
+      const options: tls.ConnectionOptions = {
+        host: this.profile.host,
+        port: this.profile.port,
+        pfx,
+        passphrase: this.profile.clientCertPassword,
+        rejectUnauthorized: !this.profile.trustAllServerCerts,
+        servername: net.isIP(this.profile.host) ? undefined : this.profile.host,
+      };
+      if (this.profile.caCertBase64 && !this.profile.trustAllServerCerts) {
+        options.ca = Buffer.from(this.profile.caCertBase64, 'base64');
+      }
 
-      sock.setTimeout(timeoutMs, () => {
-        if (!settled) {
+      this.recvBuffer = Buffer.alloc(0);
+
+      return new Promise<{ tlsProtocol: string | null }>((resolve, reject) => {
+        let settled = false;
+        const sock = tls.connect(options, () => {
+          if (settled) return;
           settled = true;
-          sock.destroy();
-          reject(new Error('mTLS 双向握手超时'));
-        }
-      });
+          sock.setTimeout(0);
+          sock.setKeepAlive(true);
+          this.socket = sock;
+          this.closed = false;
+          this.hasConnectedOnce = true;
+          this.lastWriteMs = Date.now();
+          this.lastReadMs = Date.now();
+          const tlsProtocol = sock.getProtocol();
+          this.onLog(
+            LogLevel.INFO,
+            'mTLS',
+            `${isReconnect ? 'mTLS 隧道重连成功' : 'mTLS 双向 SSL 握手成功'} -> ${endpoint} (${tlsProtocol ?? 'TLSv1.3'})`
+          );
+          this.sendFrame(Buffer.from(encodeFrame({ type: FrameType.HEARTBEAT })));
+          this.onLog(
+            LogLevel.PROTOCOL,
+            'mTLS',
+            `mTLS 复用隧道已就绪，已向 ${endpoint} 发送初始心跳`
+          );
+          this.startHeartbeat();
+          resolve({ tlsProtocol });
+        });
 
-      sock.on('data', (chunk) => this.handleInboundData(chunk));
-      sock.on('error', (err) => {
-        if (!settled) {
-          settled = true;
-          reject(new Error(err.message || 'mTLS 握手失败'));
-        } else {
-          this.onLog(LogLevel.WARN, 'mTLS-RX', `连接断开: ${err.message}`);
-          this.closeAll('mTLS 读取异常');
-        }
+        sock.setTimeout(timeoutMs, () => {
+          if (!settled) {
+            settled = true;
+            sock.destroy();
+            reject(new Error('mTLS 双向握手超时'));
+          }
+        });
+
+        sock.on('data', (chunk) => this.handleInboundData(chunk));
+        sock.on('error', (err) => {
+          if (!settled) {
+            settled = true;
+            reject(new Error(err.message || 'mTLS 握手失败'));
+          } else {
+            this.onLog(LogLevel.WARN, 'mTLS-RX', `连接断开: ${err.message}`);
+            this.closeAll(`mTLS 读取异常: ${err.message}`);
+          }
+        });
+        sock.on('close', () => {
+          if (settled && this.socket === sock) {
+            this.closeAll('mTLS 通道已关闭');
+          }
+        });
       });
-      sock.on('close', () => {
-        if (settled) {
-          this.closeAll('mTLS 通道已关闭');
-        }
-      });
-    });
+    })();
+
+    try {
+      return await this.connectPromise;
+    } finally {
+      this.connectPromise = null;
+    }
   }
 
   private startHeartbeat() {
@@ -192,6 +227,11 @@ class MtlsMuxChannel {
             pending.resolve(true);
           }
         } else if (frame.type === FrameType.CONNECTION_ERROR) {
+          this.onLog(
+            LogLevel.WARN,
+            'mTLS-RX',
+            `服务端拒绝目标建连 (${frame.token.slice(0, 8)})`
+          );
           const pending = this.pendingConnects.get(frame.token);
           if (pending) {
             clearTimeout(pending.timer);
@@ -286,6 +326,12 @@ class MtlsMuxChannel {
         this.pendingConnects.delete(token);
         this.activeStreams.delete(token);
         reject(new Error('发送 mTLS CONNECTION 报文失败'));
+      } else {
+        this.onLog(
+          LogLevel.PROTOCOL,
+          'mTLS-TX',
+          `发送 CONNECTION -> ${targetHost}:${targetPort} (${token.slice(0, 8)})`
+        );
       }
     });
 
@@ -316,6 +362,7 @@ class MtlsMuxChannel {
       this.socket.destroy();
     }
     this.socket = null;
+    this.recvBuffer = Buffer.alloc(0);
     this.onLog(LogLevel.INFO, 'mTLS', `关闭复用通道: ${reason}`);
   }
 }
@@ -726,13 +773,8 @@ export class PcProxyEngine extends EventEmitter {
     try {
       if (profile.protocol === ProxyProtocol.MTLS_MUX) {
         const channel = new MtlsMuxChannel(profile, (lvl, tag, msg) => this.addLog(lvl, tag, msg));
-        const { tlsProtocol } = await channel.connect(6000);
+        await channel.connect(6000);
         this.mtlsChannel = channel;
-        this.addLog(
-          LogLevel.INFO,
-          'mTLS',
-          `mTLS 双向 SSL 握手成功 -> ${endpoint} (${tlsProtocol ?? 'TLSv1.3'})`
-        );
       }
 
       await this.startLocalListener();
@@ -867,6 +909,15 @@ export class PcProxyEngine extends EventEmitter {
         try {
           const routed = await this.openRoutedUpstream(targetHost, targetPort);
           clientSocket.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
+          const connLabel =
+            routed.resolvedIp && routed.resolvedIp !== targetHost
+              ? `${routed.targetLabel} (${routed.resolvedIp})`
+              : routed.targetLabel;
+          this.addLog(
+            LogLevel.PROTOCOL,
+            ROUTE_OUTCOME_META[routed.outcome].label,
+            `建立连接 -> ${connLabel}:${targetPort}`
+          );
           this.pipeStreams(
             clientSocket,
             routed,
@@ -916,6 +967,15 @@ export class PcProxyEngine extends EventEmitter {
         try {
           const routed = await this.openRoutedUpstream(targetHost, targetPort);
           clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+          const connLabel =
+            routed.resolvedIp && routed.resolvedIp !== targetHost
+              ? `${routed.targetLabel} (${routed.resolvedIp})`
+              : routed.targetLabel;
+          this.addLog(
+            LogLevel.PROTOCOL,
+            ROUTE_OUTCOME_META[routed.outcome].label,
+            `建立连接 -> ${connLabel}:${targetPort}`
+          );
           this.pipeStreams(
             clientSocket,
             routed,
@@ -937,13 +997,27 @@ export class PcProxyEngine extends EventEmitter {
           const targetHost = parsedUrl.hostname;
           const targetPort = Number(parsedUrl.port) || (parsedUrl.protocol === 'https:' ? 443 : 80);
           const routed = await this.openRoutedUpstream(targetHost, targetPort);
+          const connLabel =
+            routed.resolvedIp && routed.resolvedIp !== targetHost
+              ? `${routed.targetLabel} (${routed.resolvedIp})`
+              : routed.targetLabel;
+          this.addLog(
+            LogLevel.PROTOCOL,
+            ROUTE_OUTCOME_META[routed.outcome].label,
+            `建立连接 -> ${connLabel}:${targetPort}`
+          );
           const rewrittenFirstLine = `${method} ${parsedUrl.pathname}${parsedUrl.search} HTTP/1.1`;
           const restHeaders = headerText.split(/\r?\n/).slice(1).join('\r\n');
           const outboundReq = Buffer.from(`${rewrittenFirstLine}\r\n${restHeaders}\r\n\r\n`, 'latin1');
           const initialPayload =
             leftover.length > 0 ? Buffer.concat([outboundReq, leftover]) : outboundReq;
           this.pipeStreams(clientSocket, routed, targetHost, targetPort, initialPayload);
-        } catch {
+        } catch (err) {
+          this.addLog(
+            LogLevel.WARN,
+            'HTTP',
+            `请求 ${rawTarget} 失败: ${err instanceof Error ? err.message : String(err)}`
+          );
           clientSocket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
         }
       }

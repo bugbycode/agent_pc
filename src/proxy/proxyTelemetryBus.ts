@@ -9,7 +9,7 @@ import {
   TrafficSnapshot,
 } from '../model/proxyModels';
 
-const MAX_LOG_ENTRIES = 250;
+const MAX_LOG_ENTRIES = 500;
 const MAX_ROUTE_RECORDS = 120;
 
 export interface TelemetryState {
@@ -264,6 +264,12 @@ class ProxyTelemetryBusImpl {
     daemonRouteRecords: RouteTraceRecord[]
   ) {
     let nextLogs = this.state.logs;
+    if (
+      daemonLogs.length > 0 &&
+      daemonLogs[daemonLogs.length - 1].id < this.lastDaemonLogId
+    ) {
+      this.lastDaemonLogId = 0;
+    }
     const unseenDaemonLogs = daemonLogs.filter((entry) => entry.id > this.lastDaemonLogId);
     if (unseenDaemonLogs.length > 0) {
       this.lastDaemonLogId = unseenDaemonLogs[unseenDaemonLogs.length - 1].id;

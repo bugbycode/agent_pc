@@ -85,7 +85,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
             : '尚未配置服务端';
 
   const isTesting = activeServer ? testingServerIds.has(activeServer.id) : false;
-  const recentLogs = [...logs].slice(-50).reverse();
+  const recentLogs = [...logs].slice(-80).reverse();
   const {
     scrollRef: logsScrollRef,
     scrollState: logsScrollState,

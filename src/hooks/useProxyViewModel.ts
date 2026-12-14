@@ -114,7 +114,7 @@ export function useProxyViewModel(options: {
     void syncOnceFromDaemon();
     pollTimerRef.current = window.setInterval(() => {
       void syncOnceFromDaemon();
-    }, 1000);
+    }, 700);
   }, [stopStatusPolling, syncOnceFromDaemon]);
 
   useEffect(() => {
@@ -154,12 +154,12 @@ export function useProxyViewModel(options: {
         return;
       }
 
+      startStatusPolling();
+
       const handshake = await testServerHandshake(profile, 4000);
       if (handshake.ok && handshake.latencyMs) {
         setServers(proxyConfigRepository.updateServerLatency(profile.id, handshake.latencyMs));
       }
-
-      startStatusPolling();
     },
     [startStatusPolling, stopStatusPolling, syncOnceFromDaemon]
   );
