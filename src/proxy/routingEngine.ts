@@ -347,6 +347,76 @@ export const LocalProbeEvaluator = {
     );
   },
 
+  isConnectionResetThrowable(err: unknown): boolean {
+    if (err === null || err === undefined) return false;
+    const visited = new Set<unknown>();
+    const queue: unknown[] = [err];
+
+    while (queue.length > 0 && visited.size < 32) {
+      const current = queue.shift();
+      if (current === null || current === undefined || visited.has(current)) continue;
+      visited.add(current);
+
+      if (typeof current === 'object') {
+        const rec = current as {
+          name?: unknown;
+          code?: unknown;
+          message?: unknown;
+          cause?: unknown;
+          suppressed?: unknown;
+          errors?: unknown;
+        };
+        const name = typeof rec.name === 'string' ? rec.name : '';
+        const code = typeof rec.code === 'string' ? rec.code.toUpperCase() : '';
+        if (
+          name === 'EOFError' ||
+          code === 'ECONNRESET' ||
+          code === 'EPIPE' ||
+          code === 'ECONNABORTED'
+        ) {
+          return true;
+        }
+        const msg = typeof rec.message === 'string' ? rec.message.toLowerCase() : '';
+        if (
+          msg.includes('connection reset') ||
+          msg.includes('reset by peer') ||
+          msg.includes('econnreset') ||
+          msg.includes('broken pipe') ||
+          msg.includes('epipe') ||
+          msg.includes('connection abort') ||
+          msg.includes('econnaborted') ||
+          msg.includes('unexpected eof')
+        ) {
+          return true;
+        }
+        if (rec.cause !== undefined && rec.cause !== null) {
+          queue.push(rec.cause);
+        }
+        if (Array.isArray(rec.suppressed)) {
+          for (const sup of rec.suppressed) queue.push(sup);
+        }
+        if (Array.isArray(rec.errors)) {
+          for (const nested of rec.errors) queue.push(nested);
+        }
+      } else if (typeof current === 'string') {
+        const msg = current.toLowerCase();
+        if (
+          msg.includes('connection reset') ||
+          msg.includes('reset by peer') ||
+          msg.includes('econnreset') ||
+          msg.includes('broken pipe') ||
+          msg.includes('epipe') ||
+          msg.includes('connection abort') ||
+          msg.includes('econnaborted') ||
+          msg.includes('unexpected eof')
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  },
+
   buildHeadProbeRequest(hostHeader: string): string {
     return [
       'HEAD / HTTP/1.1',

@@ -490,6 +490,9 @@ export class ProxyConfigRepository {
     if (existing !== null && !existing.autoDetected && existing.action !== RoutingRuleAction.AUTO) {
       return current;
     }
+    if (existing === null && action === RoutingRuleAction.AUTO) {
+      return current;
+    }
 
     const autoDetectedFlag = action !== RoutingRuleAction.PROXY;
     const newRule: RoutingRule = {
