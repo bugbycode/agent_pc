@@ -51,13 +51,13 @@ export function App() {
   });
 
   return (
-    <div className="flex min-h-screen flex-col bg-[#070C18] text-[#F1F5F9]">
+    <div className="flex h-screen flex-col overflow-hidden bg-[#070C18] text-[#F1F5F9]">
       {/* Top Bar matching MainActivity.kt */}
-      <header className="sticky top-0 z-30 flex h-[38px] w-full items-center justify-center border-b border-[#334155]/30 bg-[#070C18]">
+      <header className="sticky top-0 z-30 flex h-[38px] w-full shrink-0 items-center justify-center border-b border-[#334155]/30 bg-[#070C18]">
         <span className="font-display text-sm font-semibold text-[#94A3B8]">NetRelay</span>
       </header>
 
-      <div className="flex flex-1 pb-16 md:pb-0">
+      <div className="flex min-h-0 flex-1 pb-16 md:pb-0">
         {/* Desktop/Tablet NavigationRail */}
         <aside
           aria-label="主导航"
@@ -96,7 +96,7 @@ export function App() {
         </aside>
 
         {/* Main Content Viewport */}
-        <main className="min-w-0 flex-1 overflow-y-auto">
+        <main className="min-h-0 min-w-0 flex-1 overflow-y-auto">
           {currentRoute === 'dashboard' && (
             <DashboardScreen
               state={vm.state}

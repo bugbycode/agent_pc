@@ -3,6 +3,8 @@ import {
   ArrowDown,
   ArrowRight,
   ArrowUp,
+  ChevronsDown,
+  ChevronsUp,
   Gauge,
   GitBranch,
   Network,
@@ -11,6 +13,7 @@ import {
   Terminal,
   Zap,
 } from 'lucide-react';
+import { useVerticalDragScroll } from '../hooks/useVerticalDragScroll';
 import {
   ConnectionStatus,
   DEFAULT_ROUTING_MODE_META,
@@ -82,12 +85,19 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
             : '尚未配置服务端';
 
   const isTesting = activeServer ? testingServerIds.has(activeServer.id) : false;
-  const recentLogs = [...logs].slice(-16).reverse();
+  const recentLogs = [...logs].slice(-50).reverse();
+  const {
+    scrollRef: logsScrollRef,
+    scrollState: logsScrollState,
+    scrollHandlers: logsScrollHandlers,
+    scrollToTop: scrollLogsToTop,
+    scrollToBottom: scrollLogsToBottom,
+  } = useVerticalDragScroll(recentLogs.length);
 
   return (
-    <div className="mx-auto grid h-full w-full max-w-[1440px] grid-cols-1 gap-4 px-4 py-3 md:grid-cols-[52fr_48fr] md:gap-5 md:px-6 md:py-4">
+    <div className="mx-auto grid w-full max-w-[1440px] grid-cols-1 gap-4 px-4 py-3 md:h-full md:min-h-0 md:grid-cols-[52fr_48fr] md:gap-5 md:overflow-hidden md:px-6 md:py-4">
       {/* Left column */}
-      <div className="flex flex-col gap-4">
+      <div className="log-scroll-area flex flex-col gap-4 md:min-h-0 md:overflow-y-auto md:pr-1">
         {/* HeroTunnelCard */}
         <section className="relative overflow-hidden rounded-[24px] border border-[#334155]/50 bg-[#0F172A]">
           <img
@@ -212,7 +222,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
       </div>
 
       {/* Right column */}
-      <div className="flex min-h-0 flex-col gap-4">
+      <div className="flex min-h-0 flex-col gap-4 md:h-full">
         {/* ActiveServerAndAutoCard */}
         <section className="flex flex-col gap-3 rounded-[20px] border border-[#334155]/45 bg-[#162038] p-4">
           <div className="flex items-center justify-between gap-3">
@@ -288,29 +298,65 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
         </section>
 
         {/* RecentLogsCard */}
-        <section className="flex min-h-[210px] flex-1 flex-col rounded-[20px] border border-[#334155]/45 bg-[#162038] p-3.5">
-          <div className="flex items-center justify-between gap-2">
+        <section className="flex h-[280px] flex-col rounded-[20px] border border-[#334155]/45 bg-[#162038] p-3.5 md:h-auto md:min-h-[220px] md:flex-1">
+          <div className="flex shrink-0 items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Terminal className="h-[18px] w-[18px] text-[#6366F1]" />
               <h2 className="text-base font-semibold text-[#F1F5F9]">实时协议流</h2>
+              {recentLogs.length > 0 && (
+                <span className="rounded-md bg-[#0F172A]/80 px-1.5 py-0.5 font-mono-tabular text-[11px] text-[#94A3B8]">
+                  {recentLogs.length}
+                </span>
+              )}
             </div>
-            <button
-              type="button"
-              onClick={onOpenLogs}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-xs font-semibold text-[#22D3EE] transition-colors hover:bg-[#1E293B] whitespace-nowrap"
-            >
-              <span>全部日志</span>
-              <ArrowRight className="h-4 w-4" />
-            </button>
+            <div className="flex items-center gap-1">
+              {logsScrollState.hasOverflow && (
+                <>
+                  <button
+                    type="button"
+                    disabled={!logsScrollState.canScrollUp}
+                    onClick={scrollLogsToTop}
+                    title="回到最新"
+                    aria-label="协议流回到顶部"
+                    className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-md text-[#94A3B8] transition-colors hover:bg-[#1E293B] hover:text-[#22D3EE] disabled:cursor-default disabled:opacity-30"
+                  >
+                    <ChevronsUp className="h-4 w-4" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!logsScrollState.canScrollDown}
+                    onClick={scrollLogsToBottom}
+                    title="滚动到底部"
+                    aria-label="协议流滚动到底部"
+                    className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-md text-[#94A3B8] transition-colors hover:bg-[#1E293B] hover:text-[#22D3EE] disabled:cursor-default disabled:opacity-30"
+                  >
+                    <ChevronsDown className="h-4 w-4" />
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={onOpenLogs}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-xs font-semibold text-[#22D3EE] transition-colors hover:bg-[#1E293B] whitespace-nowrap"
+              >
+                <span>全部日志</span>
+                <ArrowRight className="h-4 w-4" />
+              </button>
+            </div>
           </div>
 
-          <div className="mt-2 flex-1 overflow-y-auto">
+          <div
+            ref={logsScrollRef}
+            data-testid="recent_logs_scroll_container"
+            {...logsScrollHandlers}
+            className="log-scroll-area mt-2 min-h-0 flex-1 touch-pan-y select-text overflow-y-auto pr-1.5"
+          >
             {recentLogs.length === 0 ? (
               <div className="flex h-full min-h-[140px] items-center justify-center px-3 text-center text-[13px] text-[#94A3B8]">
                 启动代理或握手测速后将在此显示实时报文日志
               </div>
             ) : (
-              <div className="flex flex-col gap-1.5">
+              <div className="flex flex-col gap-1.5 pb-1">
                 {recentLogs.map((entry) => {
                   const tagColor =
                     entry.level === LogLevel.INFO

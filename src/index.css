@@ -100,3 +100,31 @@
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(148, 163, 184, 0.38);
 }
+
+.log-scroll-area {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.45) rgba(15, 23, 42, 0.45);
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+.log-scroll-area::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.log-scroll-area::-webkit-scrollbar-track {
+  background: rgba(15, 23, 42, 0.45);
+  border-radius: 9999px;
+}
+
+.log-scroll-area::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.42);
+  border-radius: 9999px;
+  border: 1px solid rgba(15, 23, 42, 0.45);
+}
+
+.log-scroll-area::-webkit-scrollbar-thumb:hover {
+  background: rgba(34, 211, 238, 0.65);
+}

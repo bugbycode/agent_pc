@@ -1,7 +1,8 @@
 import React, { useMemo, useState } from 'react';
-import { Server, Settings2, Terminal, Trash2 } from 'lucide-react';
+import { ChevronsDown, ChevronsUp, Server, Settings2, Terminal, Trash2 } from 'lucide-react';
 import { LogLevel, ProxyLogEntry } from '../model/proxyModels';
 import { ProxyUiState } from '../hooks/useProxyViewModel';
+import { useVerticalDragScroll } from '../hooks/useVerticalDragScroll';
 import { formatTimeWithMs, ToggleSwitch } from '../components/ProxyComponents';
 
 interface LogsAndSettingsScreenProps {
@@ -36,9 +37,9 @@ export const LogsAndSettingsScreen: React.FC<LogsAndSettingsScreenProps> = ({
   const [mobileTab, setMobileTab] = useState<0 | 1>(0);
 
   return (
-    <div className="mx-auto flex h-full w-full max-w-[1440px] flex-col md:grid md:grid-cols-[45fr_55fr] md:gap-5 md:px-6 md:py-4">
+    <div className="mx-auto flex h-full min-h-0 w-full max-w-[1440px] flex-col overflow-hidden md:grid md:grid-cols-[45fr_55fr] md:gap-5 md:px-6 md:py-4">
       {/* Mobile-only TabRow */}
-      <div className="grid grid-cols-2 border-b border-[#334155]/45 bg-[#0F172A] md:hidden">
+      <div className="grid shrink-0 grid-cols-2 border-b border-[#334155]/45 bg-[#0F172A] md:hidden">
         <button
           type="button"
           onClick={() => setMobileTab(0)}
@@ -69,7 +70,9 @@ export const LogsAndSettingsScreen: React.FC<LogsAndSettingsScreenProps> = ({
 
       {/* SettingsPane (first on desktop, tab 1 on mobile) */}
       <div
-        className={`p-4 md:block md:p-0 ${mobileTab === 1 ? 'block' : 'hidden'}`}
+        className={`log-scroll-area min-h-0 overflow-y-auto p-4 md:block md:p-0 md:pr-1 ${
+          mobileTab === 1 ? 'block flex-1' : 'hidden'
+        }`}
       >
         <SettingsPane
           state={state}
@@ -108,26 +111,65 @@ const LogsPane: React.FC<LogsPaneProps> = ({ logs, onClearLogs }) => {
     return [...base].reverse();
   }, [logs, filter]);
 
+  const {
+    scrollRef: logsScrollRef,
+    scrollState: logsScrollState,
+    scrollHandlers: logsScrollHandlers,
+    scrollToTop: scrollLogsToTop,
+    scrollToBottom: scrollLogsToBottom,
+  } = useVerticalDragScroll(filteredLogs.length);
+
   return (
-    <section className="flex h-full min-h-[420px] flex-col rounded-[20px] border border-[#334155]/45 bg-[#162038] p-3.5">
-      <div className="flex items-center justify-between gap-2">
+    <section className="flex h-full min-h-0 flex-1 flex-col rounded-[20px] border border-[#334155]/45 bg-[#162038] p-3.5">
+      <div className="flex shrink-0 items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <Terminal className="h-5 w-5 text-[#22D3EE]" />
           <h2 className="text-base font-semibold text-[#F1F5F9]">报文与握手日志</h2>
+          {filteredLogs.length > 0 && (
+            <span className="rounded-md bg-[#0F172A]/80 px-1.5 py-0.5 font-mono-tabular text-[11px] text-[#94A3B8]">
+              {filteredLogs.length}
+            </span>
+          )}
         </div>
 
-        <button
-          type="button"
-          onClick={onClearLogs}
-          aria-label="清空日志"
-          data-testid="clear_logs_button"
-          className="inline-flex h-10 w-10 cursor-pointer items-center justify-center rounded-full text-[#94A3B8] transition-colors hover:bg-[#1E293B] hover:text-[#F1F5F9]"
-        >
-          <Trash2 className="h-5 w-5" />
-        </button>
+        <div className="flex items-center gap-1">
+          {logsScrollState.hasOverflow && (
+            <>
+              <button
+                type="button"
+                disabled={!logsScrollState.canScrollUp}
+                onClick={scrollLogsToTop}
+                title="回到最新"
+                aria-label="日志回到顶部"
+                className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-[#94A3B8] transition-colors hover:bg-[#1E293B] hover:text-[#22D3EE] disabled:cursor-default disabled:opacity-30"
+              >
+                <ChevronsUp className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                disabled={!logsScrollState.canScrollDown}
+                onClick={scrollLogsToBottom}
+                title="滚动到底部"
+                aria-label="日志滚动到底部"
+                className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-[#94A3B8] transition-colors hover:bg-[#1E293B] hover:text-[#22D3EE] disabled:cursor-default disabled:opacity-30"
+              >
+                <ChevronsDown className="h-4 w-4" />
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={onClearLogs}
+            aria-label="清空日志"
+            data-testid="clear_logs_button"
+            className="inline-flex h-10 w-10 cursor-pointer items-center justify-center rounded-full text-[#94A3B8] transition-colors hover:bg-[#1E293B] hover:text-[#F1F5F9]"
+          >
+            <Trash2 className="h-5 w-5" />
+          </button>
+        </div>
       </div>
 
-      <div className="mt-2 flex flex-wrap gap-2">
+      <div className="mt-2 flex shrink-0 flex-wrap gap-2">
         {Object.values(LogFilter).map((item) => {
           const selected = filter === item;
           return (
@@ -147,15 +189,20 @@ const LogsPane: React.FC<LogsPaneProps> = ({ logs, onClearLogs }) => {
         })}
       </div>
 
-      <div className="my-2.5 h-px w-full bg-[#334155]/35" />
+      <div className="my-2.5 h-px w-full shrink-0 bg-[#334155]/35" />
 
-      <div className="flex-1 overflow-y-auto">
+      <div
+        ref={logsScrollRef}
+        data-testid="logs_scroll_container"
+        {...logsScrollHandlers}
+        className="log-scroll-area min-h-0 flex-1 touch-pan-y select-text overflow-y-auto pr-1.5"
+      >
         {filteredLogs.length === 0 ? (
           <div className="flex h-full min-h-[240px] items-center justify-center text-[13px] text-[#94A3B8]">
             暂无匹配的协议日志
           </div>
         ) : (
-          <div className="flex flex-col gap-2">
+          <div className="flex flex-col gap-2 pb-1">
             {filteredLogs.map((entry) => {
               const levelColor =
                 entry.level === LogLevel.INFO
