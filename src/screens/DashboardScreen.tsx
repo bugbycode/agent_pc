@@ -9,6 +9,7 @@ import {
   GitBranch,
   Network,
   Plus,
+  RefreshCw,
   Server,
   Terminal,
   Zap,
@@ -19,7 +20,10 @@ import {
   DEFAULT_ROUTING_MODE_META,
   getServerEndpoint,
   LogLevel,
+  ProxyProtocol,
   ProxyServerProfile,
+  TunnelConnectionStatus,
+  TunnelSnapshot,
 } from '../model/proxyModels';
 import { ProxyUiState } from '../hooks/useProxyViewModel';
 import {
@@ -36,6 +40,7 @@ import {
 interface DashboardScreenProps {
   state: ProxyUiState;
   onToggleConnection: () => void;
+  onReconnectTunnel: () => void;
   onAutoConnectChanged: (enabled: boolean) => void;
   onTestActiveServer: (profile: ProxyServerProfile) => void;
   onAddOrEditServer: () => void;
@@ -47,6 +52,7 @@ interface DashboardScreenProps {
 export const DashboardScreen: React.FC<DashboardScreenProps> = ({
   state,
   onToggleConnection,
+  onReconnectTunnel,
   onAutoConnectChanged,
   onTestActiveServer,
   onAddOrEditServer,
@@ -54,7 +60,16 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
   onOpenRouting,
   onOpenLogs,
 }) => {
-  const { traffic, activeServer, settings, routingRules, servers, testingServerIds, logs } = state;
+  const {
+    traffic,
+    activeTunnel,
+    activeServer,
+    settings,
+    routingRules,
+    servers,
+    testingServerIds,
+    logs,
+  } = state;
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
@@ -75,13 +90,13 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
 
   const statusTitle =
     traffic.status === ConnectionStatus.CONNECTED
-      ? '全局代理已运行'
+      ? '流量接管中'
       : traffic.status === ConnectionStatus.CONNECTING
-        ? '正在创建 TUN 隧道…'
+        ? '正在接管流量…'
         : traffic.status === ConnectionStatus.ERROR
-          ? '隧道连接异常'
+          ? '流量接管异常'
           : activeServer
-            ? '代理待命中'
+            ? '未接管流量'
             : '尚未配置服务端';
 
   const isTesting = activeServer ? testingServerIds.has(activeServer.id) : false;
@@ -161,12 +176,20 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
                     {activeServer.name}
                   </div>
                   <div className="mt-0.5 max-w-full truncate font-mono-tabular text-xs font-medium text-[#94A3B8]">
-                    {getServerEndpoint(activeServer)} &nbsp;·&nbsp; 本地代理 127.0.0.1:10808
+                    {getServerEndpoint(activeServer)} &nbsp;·&nbsp; 本地 127.0.0.1:10808 · 开关仅控制流量接管
+                  </div>
+                  <div className="mt-3 w-full">
+                    <ServerTunnelStatusStrip
+                      tunnel={activeTunnel}
+                      onReconnectTunnel={onReconnectTunnel}
+                    />
                   </div>
                 </>
               ) : (
                 <>
-                  <p className="text-[13px] text-[#94A3B8]">请添加代理节点开始使用</p>
+                  <p className="text-[13px] text-[#94A3B8]">
+                    添加代理节点并配置证书后将自动与服务端建立持久化连接
+                  </p>
                   <button
                     type="button"
                     onClick={onAddOrEditServer}
@@ -279,7 +302,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
               className="inline-flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-full border border-[#334155] px-4 py-2 text-sm font-semibold text-[#22D3EE] transition-colors hover:bg-[#1E293B] whitespace-nowrap"
             >
               <Plus className="h-[18px] w-[18px]" />
-              <span>立即新增 SOCKS5 / HTTP 服务端</span>
+              <span>立即添加代理服务端节点</span>
             </button>
           )}
 
@@ -391,3 +414,77 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
     </div>
   );
 };
+
+interface ServerTunnelStatusStripProps {
+  tunnel: TunnelSnapshot;
+  onReconnectTunnel: () => void;
+}
+
+const ServerTunnelStatusStrip: React.FC<ServerTunnelStatusStripProps> = ({
+  tunnel,
+  onReconnectTunnel,
+}) => {
+  const tunnelColor =
+    tunnel.status === TunnelConnectionStatus.CONNECTED
+      ? '#10B981'
+      : tunnel.status === TunnelConnectionStatus.CONNECTING ||
+          tunnel.status === TunnelConnectionStatus.RECONNECTING
+        ? '#F59E0B'
+        : tunnel.status === TunnelConnectionStatus.ERROR
+          ? '#F43F5E'
+          : '#22D3EE';
+
+  let subtitleText = '添加节点后自动保活，与代理开关互不影响';
+  if (
+    tunnel.protocol === ProxyProtocol.MTLS_MUX &&
+    tunnel.status === TunnelConnectionStatus.CONNECTED
+  ) {
+    const prefix = tunnel.tlsProtocol ? `${tunnel.tlsProtocol} · ` : '';
+    const sentMs = tunnel.lastHeartbeatSentMillis;
+    const recvMs = tunnel.lastHeartbeatReceivedMillis;
+    if (sentMs !== null && recvMs !== null) {
+      subtitleText = `${prefix}发心跳 ${formatTime(sentMs)} · 收心跳 ${formatTime(recvMs)}`;
+    } else if (recvMs !== null) {
+      subtitleText = `${prefix}最近收心跳 ${formatTime(recvMs)}`;
+    } else if (sentMs !== null) {
+      subtitleText = `${prefix}最近发心跳 ${formatTime(sentMs)}`;
+    } else {
+      subtitleText = `${prefix}20s 心跳 / 60s 读超时重连`;
+    }
+  } else if (tunnel.errorMessage && tunnel.errorMessage.trim().length > 0) {
+    subtitleText = tunnel.errorMessage;
+  }
+
+  return (
+    <div
+      data-testid="server_tunnel_status_card"
+      className="flex w-full items-center gap-2.5 rounded-[14px] bg-[#162038]/85 px-3 py-2 text-left"
+      style={{ border: `1px solid ${tunnelColor}61` }}
+    >
+      <span
+        className="h-2 w-2 shrink-0 rounded-full"
+        style={{ backgroundColor: tunnelColor }}
+      />
+      <div className="min-w-0 flex-1">
+        <div className="truncate text-[13px] font-semibold" style={{ color: tunnelColor }}>
+          {tunnel.statusMessage}
+        </div>
+        <div className="line-clamp-2 font-mono-tabular text-[11px] text-[#94A3B8]">
+          {subtitleText}
+        </div>
+      </div>
+      <button
+        type="button"
+        onClick={onReconnectTunnel}
+        aria-label="重新连接服务端隧道"
+        title="重新连接服务端隧道"
+        data-testid="reconnect_tunnel_button"
+        className="inline-flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors hover:bg-[#1E293B]"
+        style={{ color: tunnelColor }}
+      >
+        <RefreshCw className="h-[18px] w-[18px]" />
+      </button>
+    </div>
+  );
+};
+

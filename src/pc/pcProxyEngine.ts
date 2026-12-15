@@ -1,7 +1,6 @@
 import dns from 'node:dns/promises';
 import { EventEmitter } from 'node:events';
 import net from 'node:net';
-import tls from 'node:tls';
 import { Duplex } from 'node:stream';
 import {
   ConnectionStatus,
@@ -22,15 +21,9 @@ import {
   RoutingRuleAction,
   TrafficSnapshot,
 } from '../model/proxyModels.js';
-import {
-  decodeFrameBytes,
-  encodeFrame,
-  FrameType,
-  generateTokenHex,
-  MAX_FRAME_LENGTH,
-} from '../proxy/bugByCodeCodec.js';
 import { parseIpv4OrNull } from '../proxy/ipPacketCodec.js';
 import { LocalProbeEvaluator, RoutingRuleMatcher } from '../proxy/routingEngine.js';
+import { HANDSHAKE_TIMEOUT_MS, MtlsMuxChannel, pcTunnelManager } from './pcTunnelManager.js';
 import { disableOsSystemProxy, enableOsSystemProxy } from './systemProxy.js';
 
 const LOCAL_PROXY_HOST = '127.0.0.1';
@@ -38,7 +31,7 @@ const LOCAL_PROXY_PORT = 10808;
 const MAX_LOGS = 2000;
 const MAX_ROUTE_RECORDS = 120;
 const MAX_REPLAY_BUFFER_BYTES = 32 * 1024;
-const LOCAL_PROBE_TIMEOUT_MS = 2200;
+const LOCAL_PROBE_TIMEOUT_MS = 1800;
 const LOCAL_CONNECT_TIMEOUT_MS = 5000;
 const LOCAL_TLS_FIRST_RESPONSE_TIMEOUT_MS = 2500;
 const LOCAL_FIRST_RESPONSE_TIMEOUT_MS = 4000;
@@ -90,417 +83,10 @@ interface RoutedStreamResult {
   pendingRemoteNote?: string;
 }
 
-class MtlsMuxChannel {
-  private socket: tls.TLSSocket | null = null;
-  private recvBuffer = Buffer.alloc(0);
-  private pendingConnects = new Map<
-    string,
-    { resolve: (ok: boolean) => void; timer: NodeJS.Timeout }
-  >();
-  private activeStreams = new Map<string, MtlsVirtualStream>();
-  private streamTargets = new Map<string, string>();
-  private heartbeatTimer: NodeJS.Timeout | null = null;
-  private lastWriteMs = Date.now();
-  private lastReadMs = Date.now();
-  private closed = false;
-  private hasConnectedOnce = false;
-  private connectPromise: Promise<{ tlsProtocol: string | null }> | null = null;
-
-  constructor(
-    private readonly profile: ProxyServerProfile,
-    private readonly onLog: (level: LogLevel, tag: string, msg: string) => void
-  ) {}
-
-  async connect(timeoutMs = 10000): Promise<{ tlsProtocol: string | null }> {
-    if (this.socket && !this.socket.destroyed) {
-      return { tlsProtocol: this.socket.getProtocol() };
-    }
-    if (this.connectPromise) {
-      return this.connectPromise;
-    }
-
-    const endpoint = `${this.profile.host}:${this.profile.port}`;
-    const isReconnect = this.hasConnectedOnce;
-    if (isReconnect) {
-      this.onLog(LogLevel.INFO, 'mTLS', `检测到复用通道已断开，正在重连 -> ${endpoint}`);
-    }
-
-    this.connectPromise = (async () => {
-      if (!this.profile.clientCertBase64) {
-        throw new Error('请先导入客户端证书 (.p12 / .pfx / .bks)');
-      }
-
-      const pfx = Buffer.from(this.profile.clientCertBase64, 'base64');
-      if (pfx.length >= 4) {
-        const bksVersion = pfx.readUInt32BE(0);
-        if ((bksVersion === 1 || bksVersion === 2) && pfx[0] !== 0x30) {
-          throw new Error(
-            'PC 桌面端基于 OpenSSL，不支持直接加载 Android .bks 证书，请在节点配置中改用 PKCS12 (.p12 / .pfx) 客户端证书'
-          );
-        }
-      }
-      const options: tls.ConnectionOptions = {
-        host: this.profile.host,
-        port: this.profile.port,
-        pfx,
-        passphrase: this.profile.clientCertPassword,
-        rejectUnauthorized: !this.profile.trustAllServerCerts,
-        servername: net.isIP(this.profile.host) ? undefined : this.profile.host,
-      };
-      if (this.profile.caCertBase64 && !this.profile.trustAllServerCerts) {
-        options.ca = Buffer.from(this.profile.caCertBase64, 'base64');
-      }
-
-      this.recvBuffer = Buffer.alloc(0);
-
-      return new Promise<{ tlsProtocol: string | null }>((resolve, reject) => {
-        let settled = false;
-        const sock = tls.connect(options, () => {
-          if (settled) return;
-          settled = true;
-          sock.setTimeout(0);
-          sock.setKeepAlive(true);
-          this.socket = sock;
-          this.closed = false;
-          this.hasConnectedOnce = true;
-          this.lastWriteMs = Date.now();
-          this.lastReadMs = Date.now();
-          const tlsProtocol = sock.getProtocol();
-          this.onLog(
-            LogLevel.INFO,
-            'mTLS',
-            `${isReconnect ? 'mTLS 隧道重连成功' : 'mTLS 双向 SSL 握手成功'} -> ${endpoint} (${tlsProtocol ?? 'TLSv1.3'})`
-          );
-          this.sendFrame(Buffer.from(encodeFrame({ type: FrameType.HEARTBEAT })));
-          this.onLog(
-            LogLevel.PROTOCOL,
-            'mTLS',
-            `mTLS 复用隧道已就绪，已向 ${endpoint} 发送初始心跳`
-          );
-          this.startHeartbeat();
-          resolve({ tlsProtocol });
-        });
-
-        sock.setTimeout(timeoutMs, () => {
-          if (!settled) {
-            settled = true;
-            sock.destroy();
-            reject(new Error('mTLS 双向握手超时'));
-          }
-        });
-
-        sock.on('data', (chunk) => this.handleInboundData(chunk));
-        sock.on('error', (err) => {
-          if (!settled) {
-            settled = true;
-            reject(new Error(err.message || 'mTLS 握手失败'));
-          } else {
-            this.onLog(LogLevel.WARN, 'mTLS-RX', `连接断开: ${err.message}`);
-            this.closeAll(`mTLS 读取异常: ${err.message}`);
-          }
-        });
-        sock.on('close', () => {
-          if (settled && this.socket === sock) {
-            this.closeAll('mTLS 通道已关闭');
-          }
-        });
-      });
-    })();
-
-    try {
-      return await this.connectPromise;
-    } catch (err) {
-      this.onLog(
-        LogLevel.ERROR,
-        'mTLS',
-        `mTLS 握手/建连失败 -> ${endpoint}: ${err instanceof Error ? err.message : String(err)}`
-      );
-      throw err;
-    } finally {
-      this.connectPromise = null;
-    }
-  }
-
-  private startHeartbeat() {
-    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
-    this.heartbeatTimer = setInterval(() => {
-      if (this.closed || !this.socket || this.socket.destroyed) return;
-      const now = Date.now();
-      if (now - this.lastWriteMs >= 20000) {
-        this.sendFrame(Buffer.from(encodeFrame({ type: FrameType.HEARTBEAT })));
-      }
-      if (
-        (this.pendingConnects.size > 0 || this.activeStreams.size > 0) &&
-        now - this.lastReadMs >= 60000
-      ) {
-        this.onLog(LogLevel.WARN, 'mTLS', '活跃会话超过 60s 未收到服务端响应，重连隧道');
-        this.closeAll('60s 读超时');
-      }
-    }, 5000);
-  }
-
-  private sendFrame(bytes: Buffer): boolean {
-    if (!this.socket || this.socket.destroyed || this.closed) return false;
-    this.lastWriteMs = Date.now();
-    return this.socket.write(bytes);
-  }
-
-  private handleInboundData(chunk: Buffer) {
-    this.lastReadMs = Date.now();
-    this.recvBuffer = Buffer.concat([this.recvBuffer, chunk]);
-
-    while (this.recvBuffer.length >= 5) {
-      const totalLen = this.recvBuffer.readInt32BE(1);
-      if (totalLen < 16 || totalLen > MAX_FRAME_LENGTH) {
-        this.closeAll(`非法帧长度: ${totalLen}`);
-        return;
-      }
-      const frameLen = 5 + totalLen;
-      if (this.recvBuffer.length < frameLen) break;
-
-      const rawFrame = this.recvBuffer.subarray(0, frameLen);
-      this.recvBuffer = this.recvBuffer.subarray(frameLen);
-
-      try {
-        const frame = decodeFrameBytes(rawFrame);
-        if (frame.type === FrameType.CONNECTION_SUCCESS) {
-          const target = this.streamTargets.get(frame.token) ?? '未知目标';
-          this.onLog(
-            LogLevel.PROTOCOL,
-            'mTLS-RX',
-            `收到 CONNECTION_SUCCESS -> ${target} (${frame.token.slice(0, 8)})`
-          );
-          const pending = this.pendingConnects.get(frame.token);
-          if (pending) {
-            clearTimeout(pending.timer);
-            this.pendingConnects.delete(frame.token);
-            pending.resolve(true);
-          }
-        } else if (frame.type === FrameType.CONNECTION_ERROR) {
-          const target = this.streamTargets.get(frame.token) ?? '未知目标';
-          this.streamTargets.delete(frame.token);
-          this.onLog(
-            LogLevel.WARN,
-            'mTLS-RX',
-            `服务端拒绝目标建连 -> ${target} (${frame.token.slice(0, 8)})`
-          );
-          const pending = this.pendingConnects.get(frame.token);
-          if (pending) {
-            clearTimeout(pending.timer);
-            this.pendingConnects.delete(frame.token);
-            pending.resolve(false);
-          }
-          const stream = this.activeStreams.get(frame.token);
-          if (stream) {
-            this.activeStreams.delete(frame.token);
-            stream.closeFromRemote();
-          }
-        } else if (frame.type === FrameType.TRANSFER_DATA) {
-          const stream = this.activeStreams.get(frame.token);
-          if (stream && frame.data && frame.data.length > 0) {
-            stream.push(Buffer.from(frame.data));
-          } else if (!stream) {
-            this.sendFrame(
-              Buffer.from(encodeFrame({ type: FrameType.CLOSE_CONNECTION, token: frame.token }))
-            );
-          }
-        } else if (frame.type === FrameType.CLOSE_CONNECTION) {
-          const target = this.streamTargets.get(frame.token) ?? '未知目标';
-          this.streamTargets.delete(frame.token);
-          this.onLog(
-            LogLevel.PROTOCOL,
-            'mTLS-RX',
-            `收到服务端 CLOSE_CONNECTION -> ${target} (${frame.token.slice(0, 8)})`
-          );
-          const pending = this.pendingConnects.get(frame.token);
-          if (pending) {
-            clearTimeout(pending.timer);
-            this.pendingConnects.delete(frame.token);
-            pending.resolve(false);
-          }
-          const stream = this.activeStreams.get(frame.token);
-          if (stream) {
-            this.activeStreams.delete(frame.token);
-            stream.closeFromRemote();
-          }
-        }
-      } catch (err) {
-        this.onLog(
-          LogLevel.ERROR,
-          'mTLS-RX',
-          `解帧异常: ${err instanceof Error ? err.message : String(err)}`
-        );
-        this.closeAll('帧解析失败');
-        return;
-      }
-    }
-  }
-
-  private removeStream(token: string, sendClose: boolean) {
-    const target = this.streamTargets.get(token);
-    this.streamTargets.delete(token);
-    const pending = this.pendingConnects.get(token);
-    if (pending) {
-      clearTimeout(pending.timer);
-      this.pendingConnects.delete(token);
-      pending.resolve(false);
-    }
-    const existed = this.activeStreams.delete(token);
-    if (sendClose && existed && !this.closed && this.socket && !this.socket.destroyed) {
-      this.onLog(
-        LogLevel.PROTOCOL,
-        'mTLS-TX',
-        `发送 CLOSE_CONNECTION -> ${target ?? '未知目标'} (${token.slice(0, 8)})`
-      );
-      this.sendFrame(Buffer.from(encodeFrame({ type: FrameType.CLOSE_CONNECTION, token })));
-    }
-  }
-
-  async openStream(targetHost: string, targetPort: number): Promise<Duplex> {
-    if (!this.socket || this.socket.destroyed) {
-      await this.connect();
-    }
-
-    const token = generateTokenHex();
-    const targetLabel = `${targetHost}:${targetPort}`;
-    const stream = new MtlsVirtualStream(
-      (chunk) => {
-        this.sendFrame(
-          Buffer.from(
-            encodeFrame({
-              type: FrameType.TRANSFER_DATA,
-              token,
-              data: new Uint8Array(chunk),
-            })
-          )
-        );
-      },
-      () => {
-        this.removeStream(token, true);
-      }
-    );
-
-    this.streamTargets.set(token, targetLabel);
-    this.activeStreams.set(token, stream);
-
-    try {
-      const ok = await new Promise<boolean>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          this.pendingConnects.delete(token);
-          reject(new Error(`目标连接 ${targetHost}:${targetPort} 建连超时`));
-        }, 10000);
-
-        this.pendingConnects.set(token, { resolve, timer });
-        const sent = this.sendFrame(
-          Buffer.from(
-            encodeFrame({
-              type: FrameType.CONNECTION,
-              token,
-              targetHost,
-              targetPort,
-            })
-          )
-        );
-        if (!sent) {
-          clearTimeout(timer);
-          this.pendingConnects.delete(token);
-          reject(new Error('发送 mTLS CONNECTION 报文失败'));
-        } else {
-          this.onLog(
-            LogLevel.PROTOCOL,
-            'mTLS-TX',
-            `发送 CONNECTION -> ${targetHost}:${targetPort} (${token.slice(0, 8)})`
-          );
-        }
-      });
-
-      if (!ok) {
-        throw new Error(`服务端返回 CONNECTION_ERROR (${targetHost}:${targetPort})`);
-      }
-      return stream;
-    } catch (err) {
-      this.removeStream(token, true);
-      this.onLog(
-        LogLevel.WARN,
-        'mTLS',
-        `目标流建连超时或异常 -> ${targetHost}:${targetPort} (${token.slice(0, 8)}): ${
-          err instanceof Error ? err.message : String(err)
-        }`
-      );
-      throw err;
-    }
-  }
-
-  closeAll(reason: string) {
-    if (this.closed) return;
-    this.closed = true;
-    if (this.heartbeatTimer) {
-      clearInterval(this.heartbeatTimer);
-      this.heartbeatTimer = null;
-    }
-    for (const [, pending] of this.pendingConnects) {
-      clearTimeout(pending.timer);
-      pending.resolve(false);
-    }
-    this.pendingConnects.clear();
-    for (const [, stream] of this.activeStreams) {
-      stream.closeFromRemote();
-    }
-    this.activeStreams.clear();
-    this.streamTargets.clear();
-    if (this.socket && !this.socket.destroyed) {
-      this.socket.destroy();
-    }
-    this.socket = null;
-    this.recvBuffer = Buffer.alloc(0);
-    this.onLog(LogLevel.INFO, 'mTLS', `关闭复用通道: ${reason}`);
-  }
-}
-
-class MtlsVirtualStream extends Duplex {
-  private remoteClosed = false;
-  private localClosed = false;
-
-  constructor(
-    private readonly onOutbound: (chunk: Buffer) => void,
-    private readonly onLocalClose: () => void
-  ) {
-    super();
-  }
-
-  _read() {}
-
-  _write(chunk: Buffer, _encoding: BufferEncoding, callback: (error?: Error | null) => void) {
-    if (this.remoteClosed || this.localClosed) {
-      callback(new Error('Stream closed'));
-      return;
-    }
-    this.onOutbound(chunk);
-    callback();
-  }
-
-  _final(callback: (error?: Error | null) => void) {
-    if (!this.remoteClosed && !this.localClosed) {
-      this.localClosed = true;
-      this.onLocalClose();
-    }
-    callback();
-  }
-
-  _destroy(error: Error | null, callback: (error?: Error | null) => void) {
-    if (!this.remoteClosed && !this.localClosed) {
-      this.localClosed = true;
-      this.onLocalClose();
-    }
-    callback(error);
-  }
-
-  closeFromRemote() {
-    if (this.remoteClosed) return;
-    this.remoteClosed = true;
-    this.push(null);
-    this.destroy();
-  }
+interface ActiveSessionControl {
+  isUsingProxyNode: () => boolean;
+  close: (reason: string, isError: boolean) => void;
+  abortWithRst: (reason: string) => void;
 }
 
 async function openUpstreamSocks5(
@@ -705,16 +291,43 @@ export class PcProxyEngine extends EventEmitter {
   private lastSampleTimeMs = Date.now();
   private rateTimer: NodeJS.Timeout | null = null;
   private activeSockets = new Set<net.Socket>();
-  private activeSessionClosers = new Set<(reason: string, isError: boolean) => void>();
+  private activeSessions = new Set<ActiveSessionControl>();
+  private readonly tunnelClosedListener = (serverId: string, reason: string) => {
+    if (this.activeProfile?.id === serverId) {
+      this.closeProxyNodeSessions(reason);
+    }
+  };
 
   getStatusSnapshot() {
     return {
       traffic: this.traffic,
+      tunnels: pcTunnelManager.getTunnelsSnapshot(),
       logs: this.logs,
       routeRecords: this.routeRecords,
       autoRuleUpdates: this.autoRuleUpdates,
       localProxyEndpoint: `${LOCAL_PROXY_HOST}:${LOCAL_PROXY_PORT}`,
     };
+  }
+
+  appendExternalLog(level: LogLevel, tag: string, message: string) {
+    this.addLog(level, tag, message);
+  }
+
+  closeProxyNodeSessions(reason: string) {
+    let closedCount = 0;
+    for (const session of Array.from(this.activeSessions)) {
+      if (session.isUsingProxyNode()) {
+        session.abortWithRst(`隧道关闭重连: ${reason}`);
+        closedCount += 1;
+      }
+    }
+    if (closedCount > 0) {
+      this.addLog(
+        LogLevel.INFO,
+        'ENGINE',
+        `隧道关闭重连 (${reason})，已关闭 ${closedCount} 个当前代理节点浏览器会话`
+      );
+    }
   }
 
   consumeAutoRuleUpdates(): AutoRuleUpdate[] {
@@ -897,10 +510,16 @@ export class PcProxyEngine extends EventEmitter {
     this.addLog(LogLevel.INFO, 'VPN', `正在启动桌面代理通道: ${profile.name} (${protoName} @ ${endpoint})`);
 
     try {
+      pcTunnelManager.registerTunnelClosedListener(this.tunnelClosedListener);
       if (profile.protocol === ProxyProtocol.MTLS_MUX) {
-        const channel = new MtlsMuxChannel(profile, (lvl, tag, msg) => this.addLog(lvl, tag, msg));
-        await channel.connect(6000);
+        const channel = pcTunnelManager.borrowActiveMuxChannel(profile);
+        if (!channel) {
+          throw new Error('请先导入客户端证书 (.p12 / .pfx / .bks)');
+        }
+        await channel.connect(HANDSHAKE_TIMEOUT_MS);
         this.mtlsChannel = channel;
+      } else {
+        pcTunnelManager.borrowActiveMuxChannel(profile);
       }
 
       await this.startLocalListener();
@@ -1199,6 +818,8 @@ export class PcProxyEngine extends EventEmitter {
 
     let activeUpstream: Duplex = routed.stream;
     let currentOutcomeLabel = ROUTE_OUTCOME_META[routed.outcome].label;
+    let usingProxyNode =
+      routed.outcome === RouteOutcome.RULE_PROXY || routed.outcome === RouteOutcome.AUTO_PROXY;
     let allowFailover = routed.canAutoFailoverOnReset;
     let pendingLocalVerification = routed.pendingLocalVerification ?? false;
     let pendingRemoteVerification = routed.pendingRemoteVerification ?? false;
@@ -1274,21 +895,32 @@ export class PcProxyEngine extends EventEmitter {
       }
     };
 
-    const closeAll = (reason = '会话结束', isError = false) => {
+    const closeAll = (reason = '会话结束', isError = false, sendRst = false) => {
       if (closed) return;
       closed = true;
       clearWatchdog();
-      this.activeSessionClosers.delete(closeAll);
+      this.activeSessions.delete(sessionControl);
       const elapsedMs = Math.max(0, Date.now() - startedAtMs);
       this.addLog(
         isError ? LogLevel.WARN : LogLevel.PROTOCOL,
         '断开',
         `#${sessionId} 断开连接 <- ${connLabel}:${targetPort} [源端口:${srcPort}] | 方式: ${currentOutcomeLabel} | 原因: ${reason} | 耗时 ${formatElapsedMs(elapsedMs)} | ↑${formatByteCount(sessionBytesUp)} ↓${formatByteCount(sessionBytesDown)}`
       );
-      if (!client.destroyed) client.destroy();
+      if (!client.destroyed) {
+        if (sendRst && typeof client.resetAndDestroy === 'function') {
+          client.resetAndDestroy();
+        } else {
+          client.destroy();
+        }
+      }
       if (!activeUpstream.destroyed) activeUpstream.destroy();
     };
-    this.activeSessionClosers.add(closeAll);
+    const sessionControl: ActiveSessionControl = {
+      isUsingProxyNode: () => usingProxyNode,
+      close: (reason, isError) => closeAll(reason, isError, false),
+      abortWithRst: (reason) => closeAll(reason, true, true),
+    };
+    this.activeSessions.add(sessionControl);
 
     const attachUpstream = (stream: Duplex) => {
       let handled = false;
@@ -1351,6 +983,7 @@ export class PcProxyEngine extends EventEmitter {
 
             if (!replayOverflowed) {
               activeUpstream = remoteStream;
+              usingProxyNode = true;
               currentOutcomeLabel = ROUTE_OUTCOME_META[RouteOutcome.AUTO_PROXY].label;
               pendingRemoteNote = `正式访问本地不可达(${earlyLocalFailureReason})`;
               attachUpstream(remoteStream);
@@ -1539,12 +1172,12 @@ export class PcProxyEngine extends EventEmitter {
     if (!profile) throw new Error('未选择代理节点');
 
     if (profile.protocol === ProxyProtocol.MTLS_MUX) {
-      if (!this.mtlsChannel) {
-        this.mtlsChannel = new MtlsMuxChannel(profile, (lvl, tag, msg) =>
-          this.addLog(lvl, tag, msg)
-        );
+      const channel = this.mtlsChannel ?? pcTunnelManager.borrowActiveMuxChannel(profile);
+      if (!channel) {
+        throw new Error('请先导入客户端证书 (.p12 / .pfx / .bks)');
       }
-      return this.mtlsChannel.openStream(targetHost, targetPort);
+      this.mtlsChannel = channel;
+      return channel.openStream(targetHost, targetPort);
     }
     if (profile.protocol === ProxyProtocol.SOCKS5) {
       return openUpstreamSocks5(profile, targetHost, targetPort, (lvl, tag, msg) =>
@@ -2252,30 +1885,28 @@ export class PcProxyEngine extends EventEmitter {
   }
 
   async stop(silent = false): Promise<void> {
+    pcTunnelManager.unregisterTunnelClosedListener(this.tunnelClosedListener);
     if (this.rateTimer) {
       clearInterval(this.rateTimer);
       this.rateTimer = null;
     }
-    if (!silent && this.activeSessionClosers.size > 0) {
+    if (!silent && this.activeSessions.size > 0) {
       this.addLog(
         LogLevel.INFO,
         'ENGINE',
-        `正在停止代理引擎，清理 ${this.activeSessionClosers.size} 个活跃会话`
+        `正在停止本地代理监听，清理 ${this.activeSessions.size} 个活跃会话`
       );
     }
-    for (const closer of Array.from(this.activeSessionClosers)) {
-      closer('代理服务停止断开', false);
+    for (const session of Array.from(this.activeSessions)) {
+      session.close('代理服务停止断开', false);
     }
-    this.activeSessionClosers.clear();
+    this.activeSessions.clear();
     for (const sock of this.activeSockets) {
       sock.destroy();
     }
     this.activeSockets.clear();
 
-    if (this.mtlsChannel) {
-      this.mtlsChannel.closeAll('代理停止');
-      this.mtlsChannel = null;
-    }
+    this.mtlsChannel = null;
 
     if (this.server) {
       const srv = this.server;
@@ -2286,7 +1917,7 @@ export class PcProxyEngine extends EventEmitter {
     await disableOsSystemProxy();
 
     if (!silent) {
-      this.addLog(LogLevel.INFO, 'VPN', '代理已断开');
+      this.addLog(LogLevel.INFO, 'VPN', '已停止流量接管（服务端后台隧道继续保持连接）');
     }
 
     this.traffic = {

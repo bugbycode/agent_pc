@@ -64,6 +64,7 @@ import type {
   RoutingRule,
   RoutingRuleAction,
   TrafficSnapshot,
+  TunnelSnapshot,
 } from '../model/proxyModels';
 
 export interface TargetProbeResult {
@@ -105,6 +106,7 @@ export interface AutoRuleUpdatePayload {
 export interface DaemonStatusResponse {
   ok: boolean;
   traffic: TrafficSnapshot;
+  tunnels?: Record<string, TunnelSnapshot>;
   logs: ProxyLogEntry[];
   routeRecords: RouteTraceRecord[];
   localProxyEndpoint: string;
@@ -179,3 +181,30 @@ export async function clearDaemonLogs(): Promise<void> {
     // Ignore transient failures
   }
 }
+
+export async function reconnectDaemonTunnel(
+  serverId: string
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const response = await fetch('/api/tunnel/reconnect', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ serverId }),
+    });
+    return (await response.json()) as { ok: boolean; error?: string };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : '触发重连失败',
+    };
+  }
+}
+
+export async function ensureDaemonTunnelsAlive(): Promise<void> {
+  try {
+    await fetch('/api/tunnel/ensure-alive', { method: 'POST' });
+  } catch {
+    // Ignore transient foreground wake-up errors
+  }
+}
+

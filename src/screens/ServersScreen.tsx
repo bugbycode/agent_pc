@@ -7,6 +7,7 @@ import {
   Network,
   Pencil,
   Plus,
+  RefreshCw,
   ShieldCheck,
   Trash2,
 } from 'lucide-react';
@@ -16,6 +17,7 @@ import {
   hasServerCredentials,
   ProxyProtocol,
   ProxyServerProfile,
+  TunnelConnectionStatus,
 } from '../model/proxyModels';
 import { ProxyUiState } from '../hooks/useProxyViewModel';
 import { ProtocolBadge } from '../components/ProxyComponents';
@@ -27,6 +29,7 @@ interface ServersScreenProps {
   onEditServer: (profile: ProxyServerProfile) => void;
   onDeleteServer: (serverId: string) => void;
   onTestServer: (profile: ProxyServerProfile) => void;
+  onReconnectServer: (serverId: string) => void;
 }
 
 export const ServersScreen: React.FC<ServersScreenProps> = ({
@@ -36,8 +39,9 @@ export const ServersScreen: React.FC<ServersScreenProps> = ({
   onEditServer,
   onDeleteServer,
   onTestServer,
+  onReconnectServer,
 }) => {
-  const { servers, activeServer, testingServerIds } = state;
+  const { servers, activeServer, testingServerIds, tunnels } = state;
 
   return (
     <div className="relative mx-auto h-full w-full max-w-[1440px] px-4 py-4 md:px-6">
@@ -67,11 +71,43 @@ export const ServersScreen: React.FC<ServersScreenProps> = ({
         <div className="grid grid-cols-1 gap-3 pb-24 md:grid-cols-2 xl:grid-cols-3">
           {servers.map((profile) => {
             const isActive = profile.id === activeServer?.id;
+            const tunnelSnapshot = tunnels[profile.id];
             const isTesting = testingServerIds.has(profile.id);
             const hasCertBadge =
               profile.protocol === ProxyProtocol.MTLS_MUX && hasServerClientCertificate(profile);
             const hasAuthBadge = !hasCertBadge && hasServerCredentials(profile);
             const hasLatencyBadge = profile.latencyMs !== null;
+            const hasTunnelBadge = Boolean(tunnelSnapshot);
+
+            let tunnelChipColor = '#22D3EE';
+            let tunnelChipText = '待配置就绪';
+            if (tunnelSnapshot) {
+              switch (tunnelSnapshot.status) {
+                case TunnelConnectionStatus.CONNECTED:
+                  tunnelChipColor = '#10B981';
+                  tunnelChipText =
+                    profile.protocol === ProxyProtocol.MTLS_MUX
+                      ? '隧道已连接 · 20s心跳'
+                      : '节点已连通';
+                  break;
+                case TunnelConnectionStatus.CONNECTING:
+                  tunnelChipColor = '#F59E0B';
+                  tunnelChipText = '连接服务端中…';
+                  break;
+                case TunnelConnectionStatus.RECONNECTING:
+                  tunnelChipColor = '#F59E0B';
+                  tunnelChipText = '自动重连中…';
+                  break;
+                case TunnelConnectionStatus.ERROR:
+                  tunnelChipColor = '#F43F5E';
+                  tunnelChipText = '连接异常 · 重试中';
+                  break;
+                case TunnelConnectionStatus.DISCONNECTED:
+                  tunnelChipColor = '#22D3EE';
+                  tunnelChipText = '待配置就绪';
+                  break;
+              }
+            }
 
             return (
               <article
@@ -107,8 +143,19 @@ export const ServersScreen: React.FC<ServersScreenProps> = ({
                   <ProtocolBadge protocol={profile.protocol} />
                 </div>
 
-                {(hasCertBadge || hasAuthBadge || hasLatencyBadge) && (
+                {(hasCertBadge || hasAuthBadge || hasLatencyBadge || hasTunnelBadge) && (
                   <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                    {tunnelSnapshot && (
+                      <span
+                        className="inline-flex items-center rounded-lg px-2 py-1 font-mono-tabular text-[11px] font-medium"
+                        style={{
+                          color: tunnelChipColor,
+                          backgroundColor: `${tunnelChipColor}29`,
+                        }}
+                      >
+                        {tunnelChipText}
+                      </span>
+                    )}
                     {hasCertBadge && (
                       <span className="inline-flex max-w-[200px] items-center gap-1 rounded-lg bg-[#10B981]/15 px-2 py-1 font-mono-tabular text-[11px] text-[#10B981]">
                         <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
@@ -132,37 +179,49 @@ export const ServersScreen: React.FC<ServersScreenProps> = ({
                 <div className="my-2.5 h-px w-full bg-[#334155]/35" />
 
                 <div
-                  className="flex items-center justify-end gap-1"
+                  className="flex items-center justify-between gap-1"
                   onClick={(e) => e.stopPropagation()}
                 >
                   <button
                     type="button"
-                    disabled={isTesting}
-                    onClick={() => onTestServer(profile)}
-                    data-testid={`test_server_${profile.id}`}
-                    className="inline-flex min-h-[40px] cursor-pointer items-center gap-1 rounded-full px-3 text-sm font-medium text-[#22D3EE] transition-colors hover:bg-[#1E293B] disabled:cursor-not-allowed disabled:opacity-50"
+                    onClick={() => onReconnectServer(profile.id)}
+                    data-testid={`reconnect_server_${profile.id}`}
+                    className="inline-flex min-h-[40px] cursor-pointer items-center gap-1 rounded-full px-3 text-sm font-medium text-[#22D3EE] transition-colors hover:bg-[#1E293B]"
                   >
-                    <Gauge className="h-4 w-4" />
-                    <span>{isTesting ? '测试中' : '测速'}</span>
+                    <RefreshCw className="h-4 w-4" />
+                    <span>重连</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => onEditServer(profile)}
-                    aria-label="编辑节点"
-                    data-testid={`edit_server_${profile.id}`}
-                    className="inline-flex h-10 w-10 cursor-pointer items-center justify-center rounded-full text-[#94A3B8] transition-colors hover:bg-[#1E293B] hover:text-[#F1F5F9]"
-                  >
-                    <Pencil className="h-4 w-4" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onDeleteServer(profile.id)}
-                    aria-label="删除节点"
-                    data-testid={`delete_server_${profile.id}`}
-                    className="inline-flex h-10 w-10 cursor-pointer items-center justify-center rounded-full text-[#F43F5E] transition-colors hover:bg-[#F43F5E]/15"
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </button>
+
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={isTesting}
+                      onClick={() => onTestServer(profile)}
+                      data-testid={`test_server_${profile.id}`}
+                      className="inline-flex min-h-[40px] cursor-pointer items-center gap-1 rounded-full px-3 text-sm font-medium text-[#22D3EE] transition-colors hover:bg-[#1E293B] disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <Gauge className="h-4 w-4" />
+                      <span>{isTesting ? '测试中' : '测速'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onEditServer(profile)}
+                      aria-label="编辑节点"
+                      data-testid={`edit_server_${profile.id}`}
+                      className="inline-flex h-10 w-10 cursor-pointer items-center justify-center rounded-full text-[#94A3B8] transition-colors hover:bg-[#1E293B] hover:text-[#F1F5F9]"
+                    >
+                      <Pencil className="h-4 w-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onDeleteServer(profile.id)}
+                      aria-label="删除节点"
+                      data-testid={`delete_server_${profile.id}`}
+                      className="inline-flex h-10 w-10 cursor-pointer items-center justify-center rounded-full text-[#F43F5E] transition-colors hover:bg-[#F43F5E]/15"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
                 </div>
               </article>
             );

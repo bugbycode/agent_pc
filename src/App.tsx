@@ -101,6 +101,7 @@ export function App() {
             <DashboardScreen
               state={vm.state}
               onToggleConnection={vm.toggleConnection}
+              onReconnectTunnel={() => void vm.reconnectTunnel()}
               onAutoConnectChanged={vm.setAutoConnectOnLaunch}
               onTestActiveServer={vm.testServerHandshake}
               onAddOrEditServer={() => {
@@ -127,6 +128,7 @@ export function App() {
               }}
               onDeleteServer={vm.deleteServer}
               onTestServer={vm.testServerHandshake}
+              onReconnectServer={(serverId) => void vm.reconnectTunnel(serverId)}
             />
           )}
 

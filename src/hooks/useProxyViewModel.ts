@@ -6,6 +6,7 @@ import {
   DefaultRoutingMode,
   getServerEndpoint,
   hasServerClientCertificate,
+  INITIAL_TUNNEL_SNAPSHOT,
   LogLevel,
   PROXY_PROTOCOL_META,
   ProxyLogEntry,
@@ -17,13 +18,16 @@ import {
   RoutingRule,
   RoutingRuleAction,
   TrafficSnapshot,
+  TunnelSnapshot,
 } from '../model/proxyModels';
 import { ProxyTelemetryBus } from '../proxy/proxyTelemetryBus';
 import {
   clearDaemonLogs,
   clearDaemonProbes,
+  ensureDaemonTunnelsAlive,
   fetchDaemonStatus,
   pushDaemonConfig,
+  reconnectDaemonTunnel,
   startDaemonTunnel,
   stopDaemonTunnel,
   testServerHandshake,
@@ -38,6 +42,8 @@ export interface ProxyUiState {
   routingRules: RoutingRule[];
   routeRecords: RouteTraceRecord[];
   traffic: TrafficSnapshot;
+  tunnels: Record<string, TunnelSnapshot>;
+  activeTunnel: TunnelSnapshot;
   logs: ProxyLogEntry[];
   testingServerIds: Set<string>;
   testFeedback: string | null;
@@ -105,7 +111,7 @@ export function useProxyViewModel(options: {
       void pushDaemonConfig(proxyConfigRepository.getSettings(), latestRules);
     }
 
-    ProxyTelemetryBus.syncFromDaemon(snap.traffic, snap.logs, snap.routeRecords);
+    ProxyTelemetryBus.syncFromDaemon(snap.traffic, snap.logs, snap.routeRecords, snap.tunnels);
     return snap;
   }, []);
 
@@ -118,17 +124,28 @@ export function useProxyViewModel(options: {
   }, [stopStatusPolling, syncOnceFromDaemon]);
 
   useEffect(() => {
+    const handleForeground = () => {
+      if (document.visibilityState === 'visible') {
+        void ensureDaemonTunnelsAlive().then(() => syncOnceFromDaemon());
+      }
+    };
+    const handleFocus = () => {
+      void ensureDaemonTunnelsAlive().then(() => syncOnceFromDaemon());
+    };
+    window.addEventListener('focus', handleFocus);
+    document.addEventListener('visibilitychange', handleForeground);
     return () => {
+      window.removeEventListener('focus', handleFocus);
+      document.removeEventListener('visibilitychange', handleForeground);
       stopStatusPolling();
     };
-  }, [stopStatusPolling]);
+  }, [stopStatusPolling, syncOnceFromDaemon]);
 
   const stopTunnel = useCallback(async () => {
-    stopStatusPolling();
     await stopDaemonTunnel();
     await syncOnceFromDaemon();
     ProxyTelemetryBus.setDisconnected(null);
-  }, [stopStatusPolling, syncOnceFromDaemon]);
+  }, [syncOnceFromDaemon]);
 
   const startTunnelWithProfile = useCallback(
     async (profile: ProxyServerProfile) => {
@@ -150,7 +167,6 @@ export function useProxyViewModel(options: {
       if (!startResult.ok) {
         const msg = startResult.error || '启动桌面代理失败';
         ProxyTelemetryBus.setDisconnected(msg);
-        stopStatusPolling();
         return;
       }
 
@@ -161,7 +177,7 @@ export function useProxyViewModel(options: {
         setServers(proxyConfigRepository.updateServerLatency(profile.id, handshake.latencyMs));
       }
     },
-    [startStatusPolling, stopStatusPolling, syncOnceFromDaemon]
+    [startStatusPolling, syncOnceFromDaemon]
   );
 
   const requestStartVpn = useCallback(
@@ -201,13 +217,13 @@ export function useProxyViewModel(options: {
 
       const daemonSnap = await syncOnceFromDaemon();
       setHasAttemptedAutoConnect(true);
+      startStatusPolling();
 
       if (
         daemonSnap &&
         (daemonSnap.traffic.status === ConnectionStatus.CONNECTED ||
           daemonSnap.traffic.status === ConnectionStatus.CONNECTING)
       ) {
-        startStatusPolling();
         return;
       }
 
@@ -273,16 +289,40 @@ export function useProxyViewModel(options: {
   );
 
   const deleteServer = useCallback(
-    (serverId: string) => {
+    async (serverId: string) => {
       const wasActive = activeServerId === serverId;
       const updated = proxyConfigRepository.deleteServer(serverId);
       setServers(updated);
       setActiveServerId(proxyConfigRepository.getActiveServerId());
-      if (wasActive && ProxyTelemetryBus.getSnapshot().traffic.status === ConnectionStatus.CONNECTED) {
-        void stopTunnel();
+
+      const nextActive = proxyConfigRepository.getActiveServer();
+      const trafficStatus = ProxyTelemetryBus.getSnapshot().traffic.status;
+      const vpnRunning =
+        trafficStatus === ConnectionStatus.CONNECTED ||
+        trafficStatus === ConnectionStatus.CONNECTING;
+      if (wasActive && vpnRunning) {
+        if (nextActive) {
+          await requestStartVpn(nextActive);
+        } else {
+          await stopTunnel();
+        }
       }
+      void syncOnceFromDaemon();
     },
-    [activeServerId, stopTunnel]
+    [activeServerId, requestStartVpn, stopTunnel, syncOnceFromDaemon]
+  );
+
+  const reconnectTunnel = useCallback(
+    async (serverId?: string) => {
+      const targetId = serverId ?? activeServer?.id;
+      if (!targetId) return;
+      const result = await reconnectDaemonTunnel(targetId);
+      if (!result.ok && result.error) {
+        onShowMessage(result.error);
+      }
+      await syncOnceFromDaemon();
+    },
+    [activeServer, onShowMessage, syncOnceFromDaemon]
   );
 
   const handleTestServerHandshake = useCallback(
@@ -460,6 +500,11 @@ export function useProxyViewModel(options: {
     void clearDaemonLogs();
   }, []);
 
+  const activeTunnel: TunnelSnapshot =
+    (activeServer ? telemetry.tunnels[activeServer.id] : undefined) ?? {
+      ...INITIAL_TUNNEL_SNAPSHOT,
+    };
+
   const uiState: ProxyUiState = {
     servers,
     activeServerId,
@@ -468,6 +513,8 @@ export function useProxyViewModel(options: {
     routingRules,
     routeRecords: telemetry.routeRecords,
     traffic: telemetry.traffic,
+    tunnels: telemetry.tunnels,
+    activeTunnel,
     logs: telemetry.logs,
     testingServerIds,
     testFeedback,
@@ -477,6 +524,7 @@ export function useProxyViewModel(options: {
   return {
     state: uiState,
     toggleConnection,
+    reconnectTunnel,
     requestStartVpn,
     importCertificate,
     saveServer,

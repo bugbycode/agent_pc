@@ -59,11 +59,11 @@ export const ConnectionOrbButton: React.FC<ConnectionOrbButtonProps> = ({
 
   const labelText =
     status === ConnectionStatus.CONNECTED
-      ? '点击断开'
+      ? '关闭代理'
       : status === ConnectionStatus.CONNECTING
-        ? '握手中...'
+        ? '接管中...'
         : status === ConnectionStatus.ERROR
-          ? '重试连接'
+          ? '重试代理'
           : '开启代理';
 
   const IconComp =

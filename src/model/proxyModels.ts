@@ -185,6 +185,44 @@ export const INITIAL_TRAFFIC_SNAPSHOT: TrafficSnapshot = {
   errorMessage: null,
 };
 
+export enum TunnelConnectionStatus {
+  DISCONNECTED = 'DISCONNECTED',
+  CONNECTING = 'CONNECTING',
+  CONNECTED = 'CONNECTED',
+  RECONNECTING = 'RECONNECTING',
+  ERROR = 'ERROR',
+}
+
+export interface TunnelSnapshot {
+  status: TunnelConnectionStatus;
+  serverId: string;
+  serverName: string;
+  endpoint: string;
+  protocol: ProxyProtocol | null;
+  tlsProtocol: string;
+  connectedSinceMillis: number | null;
+  lastHeartbeatSentMillis: number | null;
+  lastHeartbeatReceivedMillis: number | null;
+  reconnectAttempt: number;
+  statusMessage: string;
+  errorMessage: string | null;
+}
+
+export const INITIAL_TUNNEL_SNAPSHOT: TunnelSnapshot = {
+  status: TunnelConnectionStatus.DISCONNECTED,
+  serverId: '',
+  serverName: '',
+  endpoint: '',
+  protocol: null,
+  tlsProtocol: '',
+  connectedSinceMillis: null,
+  lastHeartbeatSentMillis: null,
+  lastHeartbeatReceivedMillis: null,
+  reconnectAttempt: 0,
+  statusMessage: '尚未配置代理节点',
+  errorMessage: null,
+};
+
 export interface ProxyLogEntry {
   id: number;
   timestampMillis: number;

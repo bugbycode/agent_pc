@@ -1,12 +1,16 @@
 import {
   ConnectionStatus,
+  getServerEndpoint,
   INITIAL_TRAFFIC_SNAPSHOT,
   LogLevel,
   ProxyLogEntry,
   ProxyProtocol,
+  ProxyServerProfile,
   RouteOutcome,
   RouteTraceRecord,
   TrafficSnapshot,
+  TunnelConnectionStatus,
+  TunnelSnapshot,
 } from '../model/proxyModels';
 
 const MAX_LOG_ENTRIES = 2000;
@@ -14,6 +18,7 @@ const MAX_ROUTE_RECORDS = 120;
 
 export interface TelemetryState {
   traffic: TrafficSnapshot;
+  tunnels: Record<string, TunnelSnapshot>;
   logs: ProxyLogEntry[];
   routeRecords: RouteTraceRecord[];
 }
@@ -23,6 +28,7 @@ type Listener = (state: TelemetryState) => void;
 class ProxyTelemetryBusImpl {
   private state: TelemetryState = {
     traffic: { ...INITIAL_TRAFFIC_SNAPSHOT },
+    tunnels: {},
     logs: [],
     routeRecords: [],
   };
@@ -127,6 +133,175 @@ class ProxyTelemetryBusImpl {
       traffic: {
         ...this.state.traffic,
         activeDnsSummary: clean,
+      },
+    };
+    this.emit();
+  }
+
+  setTunnelIdle(
+    serverId: string,
+    serverName = '',
+    endpoint = '',
+    protocol: ProxyProtocol | null = null,
+    statusMessage = '尚未配置代理节点',
+    errorMessage: string | null = null
+  ) {
+    if (!serverId.trim()) return;
+    this.state = {
+      ...this.state,
+      tunnels: {
+        ...this.state.tunnels,
+        [serverId]: {
+          status:
+            errorMessage !== null ? TunnelConnectionStatus.ERROR : TunnelConnectionStatus.DISCONNECTED,
+          serverId,
+          serverName,
+          endpoint,
+          protocol,
+          tlsProtocol: '',
+          connectedSinceMillis: null,
+          lastHeartbeatSentMillis: null,
+          lastHeartbeatReceivedMillis: null,
+          reconnectAttempt: 0,
+          statusMessage,
+          errorMessage,
+        },
+      },
+    };
+    this.emit();
+  }
+
+  removeTunnelState(serverId: string) {
+    if (!(serverId in this.state.tunnels)) return;
+    const next = { ...this.state.tunnels };
+    delete next[serverId];
+    this.state = { ...this.state, tunnels: next };
+    this.emit();
+  }
+
+  retainTunnelStates(validServerIds: Set<string>) {
+    const next: Record<string, TunnelSnapshot> = {};
+    for (const [id, snap] of Object.entries(this.state.tunnels)) {
+      if (validServerIds.has(id)) {
+        next[id] = snap;
+      }
+    }
+    this.state = { ...this.state, tunnels: next };
+    this.emit();
+  }
+
+  setTunnelConnecting(
+    profile: ProxyServerProfile,
+    attempt = 0,
+    statusMessage = attempt > 0
+      ? `正在重连服务端 ${getServerEndpoint(profile)} (第 ${attempt + 1} 次)...`
+      : `正在连接服务端 ${getServerEndpoint(profile)}...`
+  ) {
+    const prev = this.state.tunnels[profile.id];
+    this.state = {
+      ...this.state,
+      tunnels: {
+        ...this.state.tunnels,
+        [profile.id]: {
+          status:
+            attempt > 0 ? TunnelConnectionStatus.RECONNECTING : TunnelConnectionStatus.CONNECTING,
+          serverId: profile.id,
+          serverName: profile.name,
+          endpoint: getServerEndpoint(profile),
+          protocol: profile.protocol,
+          tlsProtocol: '',
+          connectedSinceMillis: null,
+          lastHeartbeatSentMillis: null,
+          lastHeartbeatReceivedMillis: null,
+          reconnectAttempt: attempt,
+          statusMessage,
+          errorMessage: attempt > 0 ? (prev?.errorMessage ?? null) : null,
+        },
+      },
+    };
+    this.emit();
+  }
+
+  setTunnelConnected(profile: ProxyServerProfile, tlsProtocol = '', statusMessage: string) {
+    const prev = this.state.tunnels[profile.id];
+    const now = Date.now();
+    this.state = {
+      ...this.state,
+      tunnels: {
+        ...this.state.tunnels,
+        [profile.id]: {
+          status: TunnelConnectionStatus.CONNECTED,
+          serverId: profile.id,
+          serverName: profile.name,
+          endpoint: getServerEndpoint(profile),
+          protocol: profile.protocol,
+          tlsProtocol,
+          connectedSinceMillis: prev?.connectedSinceMillis ?? now,
+          lastHeartbeatSentMillis: prev?.lastHeartbeatSentMillis ?? null,
+          lastHeartbeatReceivedMillis: prev?.lastHeartbeatReceivedMillis ?? null,
+          reconnectAttempt: 0,
+          statusMessage,
+          errorMessage: null,
+        },
+      },
+    };
+    this.emit();
+  }
+
+  setTunnelReconnecting(
+    profile: ProxyServerProfile,
+    attempt: number,
+    statusMessage: string,
+    errorMessage: string | null = null
+  ) {
+    const prev = this.state.tunnels[profile.id];
+    this.state = {
+      ...this.state,
+      tunnels: {
+        ...this.state.tunnels,
+        [profile.id]: {
+          status: TunnelConnectionStatus.RECONNECTING,
+          serverId: profile.id,
+          serverName: profile.name,
+          endpoint: getServerEndpoint(profile),
+          protocol: profile.protocol,
+          tlsProtocol: '',
+          connectedSinceMillis: null,
+          lastHeartbeatSentMillis: null,
+          lastHeartbeatReceivedMillis: null,
+          reconnectAttempt: attempt,
+          statusMessage,
+          errorMessage: errorMessage ?? prev?.errorMessage ?? null,
+        },
+      },
+    };
+    this.emit();
+  }
+
+  setTunnelError(
+    profile: ProxyServerProfile,
+    attempt: number,
+    statusMessage: string,
+    errorMessage: string
+  ) {
+    this.state = {
+      ...this.state,
+      tunnels: {
+        ...this.state.tunnels,
+        [profile.id]: {
+          status: TunnelConnectionStatus.ERROR,
+          serverId: profile.id,
+          serverName: profile.name,
+          endpoint: getServerEndpoint(profile),
+          protocol: profile.protocol,
+          tlsProtocol: '',
+          connectedSinceMillis: null,
+          lastHeartbeatSentMillis: null,
+          lastHeartbeatReceivedMillis: null,
+          reconnectAttempt: attempt,
+          statusMessage,
+          errorMessage,
+        },
       },
     };
     this.emit();
@@ -261,7 +436,8 @@ class ProxyTelemetryBusImpl {
   syncFromDaemon(
     daemonTraffic: TrafficSnapshot,
     daemonLogs: ProxyLogEntry[],
-    daemonRouteRecords: RouteTraceRecord[]
+    daemonRouteRecords: RouteTraceRecord[],
+    daemonTunnels?: Record<string, TunnelSnapshot>
   ) {
     let nextLogs = this.state.logs;
     if (
@@ -287,6 +463,7 @@ class ProxyTelemetryBusImpl {
     this.state = {
       ...this.state,
       traffic: daemonTraffic,
+      tunnels: daemonTunnels ?? this.state.tunnels,
       logs: nextLogs,
       routeRecords: daemonRouteRecords,
     };
