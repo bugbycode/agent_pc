@@ -417,6 +417,10 @@ export const LocalProbeEvaluator = {
     return false;
   },
 
+  shouldIgnoreProbeException(tcpConnected: boolean, err: unknown): boolean {
+    return tcpConnected && this.isConnectionResetThrowable(err);
+  },
+
   buildHeadProbeRequest(hostHeader: string): string {
     return [
       'HEAD / HTTP/1.1',
