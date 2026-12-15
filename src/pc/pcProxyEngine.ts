@@ -29,7 +29,7 @@ import {
   generateTokenHex,
   MAX_FRAME_LENGTH,
 } from '../proxy/bugByCodeCodec.js';
-import { isPrivateOrReservedIp, parseIpv4OrNull } from '../proxy/ipPacketCodec.js';
+import { parseIpv4OrNull } from '../proxy/ipPacketCodec.js';
 import { LocalProbeEvaluator, RoutingRuleMatcher } from '../proxy/routingEngine.js';
 import { disableOsSystemProxy, enableOsSystemProxy } from './systemProxy.js';
 
@@ -38,6 +38,23 @@ const LOCAL_PROXY_PORT = 10808;
 const MAX_LOGS = 2000;
 const MAX_ROUTE_RECORDS = 120;
 const MAX_REPLAY_BUFFER_BYTES = 32 * 1024;
+const LOCAL_PROBE_TIMEOUT_MS = 2200;
+const LOCAL_CONNECT_TIMEOUT_MS = 5000;
+const LOCAL_FIRST_RESPONSE_TIMEOUT_MS = 6000;
+
+class LocalHttpUnreachableException extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'LocalHttpUnreachableException';
+  }
+}
+
+class RemoteHttpUnreachableException extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'RemoteHttpUnreachableException';
+  }
+}
 
 function formatByteCount(bytes: number): string {
   if (bytes < 1024) return `${bytes}B`;
@@ -66,6 +83,8 @@ interface RoutedStreamResult {
   resolvedIp: string;
   routeReason: string;
   canAutoFailoverOnReset: boolean;
+  pendingRemoteVerification?: boolean;
+  pendingRemoteNote?: string;
 }
 
 class MtlsMuxChannel {
@@ -1178,6 +1197,8 @@ export class PcProxyEngine extends EventEmitter {
     let activeUpstream: Duplex = routed.stream;
     let currentOutcomeLabel = ROUTE_OUTCOME_META[routed.outcome].label;
     let allowFailover = routed.canAutoFailoverOnReset;
+    let pendingRemoteVerification = routed.pendingRemoteVerification ?? false;
+    let pendingRemoteNote = routed.pendingRemoteNote ?? '';
     let upstreamBytesRead = 0;
     let clientBytesSent = 0;
     let sessionBytesUp = 0;
@@ -1185,9 +1206,34 @@ export class PcProxyEngine extends EventEmitter {
     let clientEnded = false;
     let closed = false;
     let failoverInProgress = false;
+    let firstClientWriteStarted = false;
+    let firstResponseTimedOut = false;
+    let firstResponseWatchdog: NodeJS.Timeout | null = null;
     const initialClientChunks: Buffer[] = [];
     let bufferedClientBytes = 0;
     let replayOverflowed = false;
+
+    const clearWatchdog = () => {
+      if (firstResponseWatchdog) {
+        clearTimeout(firstResponseWatchdog);
+        firstResponseWatchdog = null;
+      }
+    };
+
+    const armWatchdogIfNeeded = () => {
+      if (firstClientWriteStarted || !allowFailover || upstreamBytesRead !== 0 || closed) return;
+      firstClientWriteStarted = true;
+      clearWatchdog();
+      firstResponseWatchdog = setTimeout(() => {
+        firstResponseWatchdog = null;
+        if (allowFailover && upstreamBytesRead === 0 && !closed && !clientEnded) {
+          firstResponseTimedOut = true;
+          if (!activeUpstream.destroyed) {
+            activeUpstream.destroy();
+          }
+        }
+      }, LOCAL_FIRST_RESPONSE_TIMEOUT_MS);
+    };
 
     const recordReplayChunk = (chunk: Buffer) => {
       if (!allowFailover || upstreamBytesRead !== 0 || replayOverflowed) return;
@@ -1207,6 +1253,7 @@ export class PcProxyEngine extends EventEmitter {
         return;
       }
       recordReplayChunk(chunk);
+      armWatchdogIfNeeded();
       this.bytesUp += chunk.length;
       clientBytesSent += chunk.length;
       sessionBytesUp += chunk.length;
@@ -1218,6 +1265,7 @@ export class PcProxyEngine extends EventEmitter {
     const closeAll = (reason = '会话结束', isError = false) => {
       if (closed) return;
       closed = true;
+      clearWatchdog();
       this.activeSessionClosers.delete(closeAll);
       const elapsedMs = Math.max(0, Date.now() - startedAtMs);
       this.addLog(
@@ -1233,16 +1281,10 @@ export class PcProxyEngine extends EventEmitter {
     const attachUpstream = (stream: Duplex) => {
       let handled = false;
 
-      const onData = (chunk: Buffer) => {
-        upstreamBytesRead += chunk.length;
-        sessionBytesDown += chunk.length;
-        this.bytesDown += chunk.length;
-        if (!client.destroyed) client.write(chunk);
-      };
-
       const onUpstreamEnd = async (failure: unknown) => {
         if (handled || stream !== activeUpstream) return;
         handled = true;
+        clearWatchdog();
         stream.removeListener('data', onData);
         stream.removeListener('error', onError);
         stream.removeListener('close', onClose);
@@ -1252,22 +1294,33 @@ export class PcProxyEngine extends EventEmitter {
           return;
         }
 
-        const earlyResetOnLocal =
-          allowFailover &&
-          upstreamBytesRead === 0 &&
-          ((failure !== null && LocalProbeEvaluator.isConnectionResetThrowable(failure)) ||
-            (failure === null &&
-              clientBytesSent > 0 &&
-              !clientEnded &&
-              (LocalProbeEvaluator.isHttpPort(targetPort) ||
-                LocalProbeEvaluator.isHttpsPort(targetPort))));
+        let earlyLocalFailureReason: string | null = null;
+        if (allowFailover && upstreamBytesRead === 0 && !closed) {
+          if (firstResponseTimedOut) {
+            earlyLocalFailureReason = `本地等待首包响应超时 (${LOCAL_FIRST_RESPONSE_TIMEOUT_MS / 1000}s)`;
+          } else if (failure instanceof LocalHttpUnreachableException) {
+            earlyLocalFailureReason = failure.message || '本地返回异常 HTTP 状态';
+          } else if (failure !== null && LocalProbeEvaluator.isConnectionResetThrowable(failure)) {
+            const msg = failure instanceof Error ? failure.message : 'Connection reset';
+            earlyLocalFailureReason = `本地连接被重置 (${msg})`;
+          } else if (failure !== null) {
+            const msg = failure instanceof Error ? failure.message : String(failure);
+            earlyLocalFailureReason = `本地访问异常 (${msg})`;
+          } else if (clientBytesSent > 0 && !clientEnded) {
+            earlyLocalFailureReason = '本地无有效响应即断开 (EOF)';
+          }
+        }
 
-        if (earlyResetOnLocal) {
+        if (earlyLocalFailureReason !== null) {
           allowFailover = false;
           failoverInProgress = true;
           if (!client.destroyed) client.pause();
           if (!stream.destroyed) stream.destroy();
           this.probeCache.delete(routed.cacheKey);
+
+          const endpoint = this.activeProfile
+            ? `${this.activeProfile.host}:${this.activeProfile.port}`
+            : '未配置节点';
 
           try {
             const remoteStream = await this.openUpstreamProxyStream(targetHost, targetPort);
@@ -1276,31 +1329,40 @@ export class PcProxyEngine extends EventEmitter {
               return;
             }
 
-            this.markRemoteProxyLocked(routed.targetLabel, routed.cacheKey);
-            const resetDetail =
-              failure instanceof Error ? failure.message : '对端提前断开';
-            this.addLog(
-              LogLevel.PROTOCOL,
-              '分流探测',
-              `#${sessionId} 正式访问本地连接被重置 (${resetDetail}) -> ${routed.cacheKey} 判定本地不可达，已锁定强制远程转发`
-            );
             this.autoRuleUpdates.push({
               pattern: routed.cacheKey,
-              action: RoutingRuleAction.PROXY,
-              note: '正式访问连接被重置(Connection reset) · 已锁定强制远程转发',
+              action: RoutingRuleAction.AUTO,
+              note: `正式访问本地异常(${earlyLocalFailureReason})，待远程转发验证`,
               updatedAtMillis: Date.now(),
             });
 
             if (!replayOverflowed) {
               activeUpstream = remoteStream;
               currentOutcomeLabel = ROUTE_OUTCOME_META[RouteOutcome.AUTO_PROXY].label;
+              pendingRemoteNote = `正式访问本地不可达(${earlyLocalFailureReason})`;
               attachUpstream(remoteStream);
-              for (const chunk of initialClientChunks) {
-                this.bytesUp += chunk.length;
-                sessionBytesUp += chunk.length;
-                if (!remoteStream.destroyed) remoteStream.write(chunk);
+              try {
+                for (const chunk of initialClientChunks) {
+                  this.bytesUp += chunk.length;
+                  sessionBytesUp += chunk.length;
+                  if (!remoteStream.destroyed) {
+                    remoteStream.write(chunk);
+                  }
+                }
+              } catch (replayErr) {
+                const replayMsg =
+                  replayErr instanceof Error ? replayErr.message : String(replayErr);
+                if (!remoteStream.destroyed) remoteStream.destroy();
+                this.handlePendingRemoteVerificationFailed(
+                  sessionId,
+                  routed.cacheKey,
+                  `重放首包到远程通道异常 (${replayMsg})`
+                );
+                closeAll(`重放首包到远程通道异常: ${replayMsg}`, true);
+                return;
               }
               initialClientChunks.length = 0;
+              pendingRemoteVerification = true;
               failoverInProgress = false;
               this.recordRoute(
                 routed.targetLabel,
@@ -1309,34 +1371,66 @@ export class PcProxyEngine extends EventEmitter {
                 RouteOutcome.AUTO_PROXY
               );
               this.addLog(
-                LogLevel.PROTOCOL,
+                LogLevel.INFO,
                 currentOutcomeLabel,
-                `#${sessionId} 切换远程重连 -> ${connLabel}:${targetPort} | 原因: 正式访问本地连接被重置，已自动转远程转发`
+                `#${sessionId} 切换远程重连 -> ${connLabel}:${targetPort} | 原因: ${earlyLocalFailureReason}，已临时转远程转发（待验证成功后锁定规则）`
               );
               if (!client.destroyed) client.resume();
               return;
             }
             if (!remoteStream.destroyed) remoteStream.destroy();
-            closeAll('重放缓冲溢出，连接关闭', true);
+            this.autoRuleUpdates.push({
+              pattern: routed.cacheKey,
+              action: RoutingRuleAction.AUTO,
+              note: `正式访问异常(${earlyLocalFailureReason})且首包缓存超限，未锁定远程规则`,
+              updatedAtMillis: Date.now(),
+            });
+            closeAll(`正式访问本地不可达(${earlyLocalFailureReason})，首包缓存超限请重试`, true);
             return;
           } catch (remoteErr) {
             const remoteMsg =
               remoteErr instanceof Error ? remoteErr.message : String(remoteErr);
-            const endpoint = this.activeProfile
-              ? `${this.activeProfile.host}:${this.activeProfile.port}`
-              : '未配置节点';
             this.autoRuleUpdates.push({
               pattern: routed.cacheKey,
               action: RoutingRuleAction.AUTO,
-              note: '正式访问连接被重置且服务端暂不可达，待重测',
+              note: `正式访问异常(${earlyLocalFailureReason})且服务端暂不可达，下次仍先走本地探测`,
               updatedAtMillis: Date.now(),
             });
             this.addLog(
               LogLevel.WARN,
               '分流探测',
-              `#${sessionId} 正式访问本地连接被重置，尝试切换远程转发(${endpoint})失败: ${remoteMsg}`
+              `#${sessionId} 正式访问本地异常(${earlyLocalFailureReason})，尝试切换远程转发(${endpoint})失败: ${remoteMsg}，下次仍先走本地探测`
             );
-            closeAll(`切换远程重连失败: ${remoteMsg}`, true);
+            closeAll(`正式访问本地不可达(${earlyLocalFailureReason})且服务端不可达: ${remoteMsg}`, true);
+            return;
+          }
+        }
+
+        let pendingRemoteFailureReason: string | null = null;
+        if (pendingRemoteVerification && upstreamBytesRead === 0 && !closed) {
+          if (failure instanceof RemoteHttpUnreachableException) {
+            pendingRemoteFailureReason = failure.message || '远程返回异常 HTTP 状态';
+          } else if (failure !== null && LocalProbeEvaluator.isConnectionResetThrowable(failure)) {
+            const msg = failure instanceof Error ? failure.message : 'Connection reset';
+            pendingRemoteFailureReason = `远程连接被重置 (${msg})`;
+          } else if (failure !== null) {
+            const msg = failure instanceof Error ? failure.message : String(failure);
+            pendingRemoteFailureReason = `远程访问异常 (${msg})`;
+          } else if (!clientEnded) {
+            pendingRemoteFailureReason =
+              clientBytesSent > 0 ? '远程无有效响应即断开 (EOF)' : '远程建连后立即断开 (EOF)';
+          }
+        }
+
+        if (pendingRemoteFailureReason !== null && pendingRemoteVerification) {
+          pendingRemoteVerification = false;
+          this.handlePendingRemoteVerificationFailed(
+            sessionId,
+            routed.cacheKey,
+            pendingRemoteFailureReason
+          );
+          if (failure === null) {
+            closeAll(`远程转发同样无法访问 (${pendingRemoteFailureReason})`, true);
             return;
           }
         }
@@ -1346,6 +1440,40 @@ export class PcProxyEngine extends EventEmitter {
         } else {
           closeAll('对端正常关闭 (Upstream FIN)', false);
         }
+      };
+
+      const onData = (chunk: Buffer) => {
+        if (
+          (allowFailover || pendingRemoteVerification) &&
+          upstreamBytesRead === 0 &&
+          LocalProbeEvaluator.isHttpPort(targetPort)
+        ) {
+          const unreachableHttp = LocalProbeEvaluator.describeUnreachableHttpResponse(chunk);
+          if (unreachableHttp !== null) {
+            const httpErr = allowFailover
+              ? new LocalHttpUnreachableException(unreachableHttp)
+              : new RemoteHttpUnreachableException(unreachableHttp);
+            void onUpstreamEnd(httpErr);
+            if (!stream.destroyed) stream.destroy();
+            return;
+          }
+        }
+
+        clearWatchdog();
+        if (upstreamBytesRead === 0 && pendingRemoteVerification) {
+          pendingRemoteVerification = false;
+          this.confirmRemoteProxyLocked(
+            sessionId,
+            routed.targetLabel,
+            routed.cacheKey,
+            pendingRemoteNote
+          );
+        }
+
+        upstreamBytesRead += chunk.length;
+        sessionBytesDown += chunk.length;
+        this.bytesDown += chunk.length;
+        if (!client.destroyed) client.write(chunk);
       };
 
       const onError = (err: Error) => {
@@ -1425,182 +1553,6 @@ export class PcProxyEngine extends EventEmitter {
     });
   }
 
-  private async probeHttpReachable(targetHost: string, targetPort: number): Promise<string> {
-    return new Promise((resolve, reject) => {
-      const sock = net.createConnection({ host: targetHost, port: targetPort });
-      let settled = false;
-      let tcpConnected = false;
-      let acc = '';
-      const finishOk = (detail: string) => {
-        if (settled) return;
-        settled = true;
-        sock.destroy();
-        resolve(detail);
-      };
-      const fail = (err: Error) => {
-        if (settled) return;
-        if (LocalProbeEvaluator.shouldIgnoreProbeException(tcpConnected, err)) {
-          finishOk('端口可达 (探测忽略连接重置，交由正式访问验证)');
-          return;
-        }
-        settled = true;
-        sock.destroy();
-        reject(err);
-      };
-      const evaluate = () => {
-        const statusLine = acc.split(/\r?\n/).find((l) => l.trim().length > 0);
-        const code = LocalProbeEvaluator.parseHttpStatusCode(statusLine);
-        if (code === null) {
-          if (tcpConnected) {
-            finishOk('端口可达 (探测未收到HTTP状态，交由正式访问验证)');
-          } else {
-            fail(new Error('本地 HTTP 响应无效或被重置'));
-          }
-          return;
-        }
-        if (LocalProbeEvaluator.isBlockedOrUnreachableHttpStatus(code)) {
-          fail(new Error(`本地返回 HTTP ${code}`));
-          return;
-        }
-        const locLine = acc
-          .split(/\r?\n/)
-          .find((l) => l.toLowerCase().startsWith('location:'));
-        const loc = locLine ? locLine.slice(locLine.indexOf(':') + 1).trim() : null;
-        if (LocalProbeEvaluator.isLoopbackHijackRedirect(code, loc)) {
-          fail(new Error(`本地 HTTP 重定向劫持 (${code})`));
-          return;
-        }
-        finishOk(`HTTP ${code}`);
-      };
-      sock.setTimeout(2200, () => fail(new Error('本地 HTTP 响应超时')));
-      sock.on('error', (err) => fail(err));
-      sock.on('connect', () => {
-        tcpConnected = true;
-        sock.setNoDelay(true);
-        sock.write(LocalProbeEvaluator.buildHeadProbeRequest(targetHost), 'latin1');
-      });
-      sock.on('data', (chunk) => {
-        acc += chunk.toString('latin1');
-        if (!acc.includes('\r\n\r\n') && !acc.includes('\n\n') && acc.length < 8192) {
-          return;
-        }
-        evaluate();
-      });
-      sock.on('end', evaluate);
-      sock.on('close', () => {
-        if (settled) return;
-        if (tcpConnected) {
-          evaluate();
-        } else {
-          fail(new Error('本地 HTTP 连接被对端提前关闭'));
-        }
-      });
-    });
-  }
-
-  private async probeHttpsReachable(
-    targetHost: string,
-    domain: string,
-    targetPort: number,
-    resolvedIpInt: number | null
-  ): Promise<string> {
-    const isPrivateLan = resolvedIpInt !== null && isPrivateOrReservedIp(resolvedIpInt);
-    return new Promise((resolve, reject) => {
-      const rawSock = net.createConnection({ host: targetHost, port: targetPort });
-      let tlsSock: tls.TLSSocket | null = null;
-      let settled = false;
-      let tcpConnected = false;
-      let acc = '';
-      const cleanup = () => {
-        if (tlsSock && !tlsSock.destroyed) tlsSock.destroy();
-        if (!rawSock.destroyed) rawSock.destroy();
-      };
-      const finishOk = (detail: string) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        resolve(detail);
-      };
-      const fail = (err: Error) => {
-        if (settled) return;
-        if (LocalProbeEvaluator.shouldIgnoreProbeException(tcpConnected, err)) {
-          finishOk('HTTPS 端口可达 (探测忽略连接重置，交由正式访问验证)');
-          return;
-        }
-        settled = true;
-        cleanup();
-        reject(err);
-      };
-      const evaluate = () => {
-        const statusLine = acc.split(/\r?\n/).find((l) => l.trim().length > 0);
-        const code = LocalProbeEvaluator.parseHttpStatusCode(statusLine);
-        if (code === null) {
-          if (tcpConnected) {
-            finishOk('HTTPS 端口可达 (探测未收到HTTP状态，交由正式访问验证)');
-          } else {
-            fail(new Error('本地 HTTPS 无有效响应或被重置'));
-          }
-          return;
-        }
-        if (LocalProbeEvaluator.isBlockedOrUnreachableHttpStatus(code)) {
-          fail(new Error(`本地返回 HTTPS ${code}`));
-          return;
-        }
-        const locLine = acc
-          .split(/\r?\n/)
-          .find((l) => l.toLowerCase().startsWith('location:'));
-        const loc = locLine ? locLine.slice(locLine.indexOf(':') + 1).trim() : null;
-        if (LocalProbeEvaluator.isLoopbackHijackRedirect(code, loc)) {
-          fail(new Error(`本地 HTTPS 重定向劫持 (${code})`));
-          return;
-        }
-        finishOk(`HTTPS ${code}`);
-      };
-
-      rawSock.setTimeout(2200, () => fail(new Error('本地连接或响应超时')));
-      rawSock.on('error', (err) => fail(err));
-      rawSock.on('connect', () => {
-        tcpConnected = true;
-        rawSock.setNoDelay(true);
-        const sock = tls.connect({
-          socket: rawSock,
-          servername: domain,
-          rejectUnauthorized: !isPrivateLan,
-        });
-        tlsSock = sock;
-        sock.setTimeout(2200, () => fail(new Error('本地连接或响应超时')));
-        sock.on('error', (err) => fail(err));
-        sock.on('secureConnect', () => {
-          sock.write(LocalProbeEvaluator.buildHeadProbeRequest(domain), 'latin1');
-        });
-        sock.on('data', (chunk) => {
-          acc += chunk.toString('latin1');
-          if (!acc.includes('\r\n\r\n') && !acc.includes('\n\n') && acc.length < 8192) {
-            return;
-          }
-          evaluate();
-        });
-        sock.on('end', evaluate);
-        sock.on('close', () => {
-          if (settled) return;
-          if (tcpConnected) {
-            evaluate();
-          } else {
-            fail(new Error('本地 HTTPS 连接被对端提前关闭'));
-          }
-        });
-      });
-      rawSock.on('close', () => {
-        if (settled || tlsSock !== null) return;
-        if (tcpConnected) {
-          finishOk('HTTPS 端口可达 (探测未收到HTTP状态，交由正式访问验证)');
-        } else {
-          fail(new Error('本地 HTTPS 连接被对端提前关闭'));
-        }
-      });
-    });
-  }
-
   private describeProbeException(err: unknown): string {
     if (LocalProbeEvaluator.isConnectionResetThrowable(err)) {
       return '本地连接被重置 (Connection reset)';
@@ -1612,7 +1564,7 @@ export class PcProxyEngine extends EventEmitter {
     const lower = msg.toLowerCase();
 
     if (code === 'ETIMEDOUT' || lower.includes('超时') || lower.includes('timed out')) {
-      return '本地连接或响应超时';
+      return '本地端口连接超时';
     }
     if (code === 'ECONNREFUSED' || lower.includes('econnrefused') || lower.includes('connection refused')) {
       return '本地端口拒绝连接';
@@ -1620,16 +1572,7 @@ export class PcProxyEngine extends EventEmitter {
     if (code === 'EHOSTUNREACH' || code === 'ENETUNREACH') {
       return '本地网络/网关不可达';
     }
-    if (
-      code.startsWith('ERR_TLS') ||
-      code.includes('CERT') ||
-      lower.includes('tls') ||
-      lower.includes('ssl') ||
-      lower.includes('certificate')
-    ) {
-      return '本地 TLS/HTTPS 握手失败';
-    }
-    return msg ? `本地不可达 (${msg})` : '本地不可达';
+    return msg ? `本地端口不可达 (${msg})` : '本地端口不可达';
   }
 
   private markRemoteProxyLocked(targetLabel: string, cacheKey: string) {
@@ -1773,7 +1716,7 @@ export class PcProxyEngine extends EventEmitter {
       );
       const allowDirectResetFailover = allowAutoResetFailover && bestRule?.autoDetected === true;
       try {
-        const stream = await this.openDirectStream(targetHost, targetPort);
+        const stream = await this.openDirectStream(targetHost, targetPort, LOCAL_CONNECT_TIMEOUT_MS);
         this.recordRoute(targetHost, resolvedIp, targetPort, RouteOutcome.RULE_DIRECT);
         return {
           stream,
@@ -1785,8 +1728,8 @@ export class PcProxyEngine extends EventEmitter {
           canAutoFailoverOnReset: allowDirectResetFailover,
         };
       } catch (localErr) {
-        if (allowDirectResetFailover && LocalProbeEvaluator.isConnectionResetThrowable(localErr)) {
-          return this.tryFailoverOnConnectReset(
+        if (allowDirectResetFailover) {
+          return this.tryFailoverOnLocalFailure(
             sessionId,
             targetHost,
             resolvedIp,
@@ -1827,30 +1770,76 @@ export class PcProxyEngine extends EventEmitter {
       };
     }
 
-    const { stream, outcome, routeReason } = await this.openWithAutoProbe(
+    const probeRes = await this.openWithAutoProbe(
       sessionId,
       srcPort,
       displayTarget,
       domain,
       targetHost,
       resolvedIp,
-      resolvedIpInt,
       targetPort,
       cacheKey,
       hasLockedOrManualRule
     );
     return {
-      stream,
-      outcome,
+      stream: probeRes.stream,
+      outcome: probeRes.outcome,
       targetLabel: targetHost,
       cacheKey,
       resolvedIp,
-      routeReason,
-      canAutoFailoverOnReset: outcome === RouteOutcome.AUTO_LOCAL,
+      routeReason: probeRes.routeReason,
+      canAutoFailoverOnReset:
+        probeRes.outcome === RouteOutcome.AUTO_LOCAL ||
+        probeRes.outcome === RouteOutcome.AUTO_FALLBACK_LOCAL,
+      pendingRemoteVerification: probeRes.pendingRemoteVerification,
+      pendingRemoteNote: probeRes.pendingRemoteNote,
     };
   }
 
-  private async tryFailoverOnConnectReset(
+  private confirmRemoteProxyLocked(
+    sessionId: number,
+    targetLabel: string,
+    cacheKey: string,
+    reasonNote: string
+  ) {
+    this.markRemoteProxyLocked(targetLabel, cacheKey);
+    const detail = reasonNote.trim() || '远程转发验证通过';
+    this.addLog(
+      LogLevel.PROTOCOL,
+      '分流探测',
+      `#${sessionId} 远程转发访问成功 -> ${cacheKey} | ${detail}，已锁定强制远程转发（再次访问不再重测）`
+    );
+    this.autoRuleUpdates.push({
+      pattern: cacheKey,
+      action: RoutingRuleAction.PROXY,
+      note: `${detail} · 已锁定强制远程转发`,
+      updatedAtMillis: Date.now(),
+    });
+  }
+
+  private handlePendingRemoteVerificationFailed(
+    sessionId: number,
+    cacheKey: string,
+    remoteReason: string
+  ) {
+    if (this.probeCache.get(cacheKey) === 'REMOTE_PROXY') {
+      return;
+    }
+    this.probeCache.delete(cacheKey);
+    this.autoRuleUpdates.push({
+      pattern: cacheKey,
+      action: RoutingRuleAction.AUTO,
+      note: `本地与远程转发均无法访问(${remoteReason})，下次仍先走本地探测`,
+      updatedAtMillis: Date.now(),
+    });
+    this.addLog(
+      LogLevel.WARN,
+      '分流探测',
+      `#${sessionId} 远程转发同样无法访问 (${remoteReason}) -> ${cacheKey} 未锁定远程规则，下次访问仍先走本地探测`
+    );
+  }
+
+  private async tryFailoverOnLocalFailure(
     sessionId: number,
     targetHost: string,
     resolvedIp: string,
@@ -1859,24 +1848,23 @@ export class PcProxyEngine extends EventEmitter {
     localErr: unknown
   ): Promise<RoutedStreamResult> {
     this.probeCache.delete(cacheKey);
-    const resetMsg = localErr instanceof Error ? localErr.message : 'Connection reset';
+    const failReason = this.describeProbeException(localErr);
     const endpoint = this.activeProfile
       ? `${this.activeProfile.host}:${this.activeProfile.port}`
       : '未配置节点';
     try {
       const remoteStream = await this.openUpstreamProxyStream(targetHost, targetPort);
-      this.markRemoteProxyLocked(targetHost, cacheKey);
-      this.addLog(
-        LogLevel.PROTOCOL,
-        '分流探测',
-        `#${sessionId} 正式访问本地连接被重置 (${resetMsg}) -> ${cacheKey} 判定本地不可达，已锁定强制远程转发`
-      );
       this.autoRuleUpdates.push({
         pattern: cacheKey,
-        action: RoutingRuleAction.PROXY,
-        note: '正式访问连接被重置(Connection reset) · 已锁定强制远程转发',
+        action: RoutingRuleAction.AUTO,
+        note: `正式访问本地异常(${failReason})，待远程转发验证`,
         updatedAtMillis: Date.now(),
       });
+      this.addLog(
+        LogLevel.INFO,
+        '分流探测',
+        `#${sessionId} 正式访问本地异常 (${failReason}) -> ${cacheKey} 已建立远程转发通道（待远程访问验证成功后锁定规则）`
+      );
       this.recordRoute(targetHost, resolvedIp, targetPort, RouteOutcome.AUTO_PROXY);
       return {
         stream: remoteStream,
@@ -1884,36 +1872,44 @@ export class PcProxyEngine extends EventEmitter {
         targetLabel: targetHost,
         cacheKey,
         resolvedIp,
-        routeReason: '正式访问本地连接被重置，已自动转远程转发',
+        routeReason: `正式访问本地不可达(${failReason})，已临时转远程转发验证`,
         canAutoFailoverOnReset: false,
+        pendingRemoteVerification: true,
+        pendingRemoteNote: `正式访问本地不可达(${failReason})`,
       };
     } catch (remoteErr) {
       const remoteMsg = remoteErr instanceof Error ? remoteErr.message : String(remoteErr);
       this.addLog(
         LogLevel.WARN,
         '分流探测',
-        `#${sessionId} 正式访问本地连接被重置，尝试切换远程转发(${endpoint})失败: ${remoteMsg}`
+        `#${sessionId} 正式访问本地异常 (${failReason})，尝试切换远程转发(${endpoint})失败: ${remoteMsg}，下次仍先走本地探测`
       );
       this.autoRuleUpdates.push({
         pattern: cacheKey,
         action: RoutingRuleAction.AUTO,
-        note: '正式访问连接被重置且服务端暂不可达，待重测',
+        note: `正式访问异常(${failReason})且服务端暂不可达，下次仍先走本地探测`,
         updatedAtMillis: Date.now(),
       });
       throw localErr;
     }
   }
 
-  private async openLocalWithResetFailover(
+  private async openLocalWithFailover(
     sessionId: number,
     targetHost: string,
     resolvedIp: string,
     targetPort: number,
     cacheKey: string,
     prefix: string
-  ): Promise<{ stream: Duplex; outcome: RouteOutcome; routeReason: string }> {
+  ): Promise<{
+    stream: Duplex;
+    outcome: RouteOutcome;
+    routeReason: string;
+    pendingRemoteVerification?: boolean;
+    pendingRemoteNote?: string;
+  }> {
     try {
-      const stream = await this.openDirectStream(targetHost, targetPort);
+      const stream = await this.openDirectStream(targetHost, targetPort, LOCAL_CONNECT_TIMEOUT_MS);
       this.recordRoute(targetHost, resolvedIp, targetPort, RouteOutcome.AUTO_LOCAL);
       return {
         stream,
@@ -1921,23 +1917,78 @@ export class PcProxyEngine extends EventEmitter {
         routeReason: `${prefix} · 免探测本地直连`,
       };
     } catch (localErr) {
-      if (LocalProbeEvaluator.isConnectionResetThrowable(localErr)) {
-        const failover = await this.tryFailoverOnConnectReset(
-          sessionId,
-          targetHost,
-          resolvedIp,
-          targetPort,
-          cacheKey,
-          localErr
+      const failReason = this.describeProbeException(localErr);
+      this.probeCache.delete(cacheKey);
+      try {
+        const remoteStream = await this.openUpstreamProxyStream(targetHost, targetPort);
+        this.autoRuleUpdates.push({
+          pattern: cacheKey,
+          action: RoutingRuleAction.AUTO,
+          note: `正式访问本地异常(${failReason})，待远程转发验证`,
+          updatedAtMillis: Date.now(),
+        });
+        this.addLog(
+          LogLevel.INFO,
+          '分流探测',
+          `#${sessionId} 正式访问本地异常 (${failReason}) -> ${cacheKey} 已建立远程转发通道（待远程访问验证成功后锁定规则）`
         );
+        this.recordRoute(targetHost, resolvedIp, targetPort, RouteOutcome.AUTO_PROXY);
         return {
-          stream: failover.stream,
-          outcome: failover.outcome,
-          routeReason: failover.routeReason,
+          stream: remoteStream,
+          outcome: RouteOutcome.AUTO_PROXY,
+          routeReason: `正式访问本地不可达(${failReason})，已临时转远程转发验证`,
+          pendingRemoteVerification: true,
+          pendingRemoteNote: `正式访问本地不可达(${failReason})`,
         };
+      } catch {
+        this.autoRuleUpdates.push({
+          pattern: cacheKey,
+          action: RoutingRuleAction.AUTO,
+          note: `正式访问异常(${failReason})且服务端暂不可达，下次仍先走本地探测`,
+          updatedAtMillis: Date.now(),
+        });
+        throw localErr;
       }
-      throw localErr;
     }
+  }
+
+  private async openRemoteWithVerificationCheck(
+    targetHost: string,
+    resolvedIp: string,
+    targetPort: number,
+    cacheKey: string,
+    prefix: string
+  ): Promise<{
+    stream: Duplex;
+    outcome: RouteOutcome;
+    routeReason: string;
+    pendingRemoteVerification: boolean;
+    pendingRemoteNote: string;
+  }> {
+    const alreadyVerified = this.probeCache.get(cacheKey) === 'REMOTE_PROXY';
+    let stream: Duplex;
+    try {
+      stream = await this.openUpstreamProxyStream(targetHost, targetPort);
+    } catch (err) {
+      if (!alreadyVerified) {
+        this.probeCache.delete(cacheKey);
+        this.autoRuleUpdates.push({
+          pattern: cacheKey,
+          action: RoutingRuleAction.AUTO,
+          note: '远程转发通道建连失败，下次仍先走本地探测',
+          updatedAtMillis: Date.now(),
+        });
+      }
+      throw err;
+    }
+    this.recordRoute(targetHost, resolvedIp, targetPort, RouteOutcome.AUTO_PROXY);
+    return {
+      stream,
+      outcome: RouteOutcome.AUTO_PROXY,
+      routeReason: alreadyVerified ? `${prefix} · 免探测远程转发` : `${prefix} · 尝试远程转发（待验证）`,
+      pendingRemoteVerification: !alreadyVerified,
+      pendingRemoteNote: alreadyVerified ? '' : '并发远程转发验证',
+    };
   }
 
   private async openWithAutoProbe(
@@ -1947,11 +1998,16 @@ export class PcProxyEngine extends EventEmitter {
     domain: string | null,
     targetHost: string,
     resolvedIp: string,
-    resolvedIpInt: number | null,
     targetPort: number,
     cacheKey: string,
     hasLockedOrManualRule: boolean
-  ): Promise<{ stream: Duplex; outcome: RouteOutcome; routeReason: string }> {
+  ): Promise<{
+    stream: Duplex;
+    outcome: RouteOutcome;
+    routeReason: string;
+    pendingRemoteVerification?: boolean;
+    pendingRemoteNote?: string;
+  }> {
     const protoName = this.activeProfile
       ? PROXY_PROTOCOL_META[this.activeProfile.protocol].displayName
       : '远程代理';
@@ -1966,7 +2022,7 @@ export class PcProxyEngine extends EventEmitter {
         '分流探测',
         `#${sessionId} 非首次探测 -> ${displayTarget}:${targetPort} [源端口:${srcPort}] | 命中探测缓存 (${this.probeDecisionLabel(cached)})，免重测直接连接`
       );
-      return this.openLocalWithResetFailover(
+      return this.openLocalWithFailover(
         sessionId,
         targetHost,
         resolvedIp,
@@ -1981,13 +2037,13 @@ export class PcProxyEngine extends EventEmitter {
         '分流探测',
         `#${sessionId} 非首次探测 -> ${displayTarget}:${targetPort} [源端口:${srcPort}] | 命中探测缓存 (${this.probeDecisionLabel(cached)})，免重测直接连接`
       );
-      const stream = await this.openUpstreamProxyStream(targetHost, targetPort);
-      this.recordRoute(targetHost, resolvedIp, targetPort, RouteOutcome.AUTO_PROXY);
-      return {
-        stream,
-        outcome: RouteOutcome.AUTO_PROXY,
-        routeReason: '非首次探测 · 命中探测缓存 · 免探测远程转发',
-      };
+      return this.openRemoteWithVerificationCheck(
+        targetHost,
+        resolvedIp,
+        targetPort,
+        cacheKey,
+        '非首次探测 · 命中探测缓存'
+      );
     }
 
     const existingInflight = this.inflightProbes.get(cacheKey);
@@ -2004,7 +2060,7 @@ export class PcProxyEngine extends EventEmitter {
           '分流探测',
           `#${sessionId} 非首次探测复用 -> ${displayTarget}:${targetPort} [源端口:${srcPort}] | 复用探测结果: ${this.probeDecisionLabel(awaited)}`
         );
-        return this.openLocalWithResetFailover(
+        return this.openLocalWithFailover(
           sessionId,
           targetHost,
           resolvedIp,
@@ -2019,13 +2075,13 @@ export class PcProxyEngine extends EventEmitter {
           '分流探测',
           `#${sessionId} 非首次探测复用 -> ${displayTarget}:${targetPort} [源端口:${srcPort}] | 复用探测结果: ${this.probeDecisionLabel(awaited)}`
         );
-        const stream = await this.openUpstreamProxyStream(targetHost, targetPort);
-        this.recordRoute(targetHost, resolvedIp, targetPort, RouteOutcome.AUTO_PROXY);
-        return {
-          stream,
-          outcome: RouteOutcome.AUTO_PROXY,
-          routeReason: '非首次探测 · 复用并发探测 · 免探测远程转发',
-        };
+        return this.openRemoteWithVerificationCheck(
+          targetHost,
+          resolvedIp,
+          targetPort,
+          cacheKey,
+          '非首次探测 · 复用并发探测'
+        );
       }
     }
 
@@ -2062,26 +2118,16 @@ export class PcProxyEngine extends EventEmitter {
       }
     }
 
-    const probeMethod = LocalProbeEvaluator.isHttpPort(targetPort)
-      ? 'HTTP HEAD'
-      : LocalProbeEvaluator.isHttpsPort(targetPort) && domain !== null
-        ? 'TLS SNI+HEAD'
-        : 'TCP 端口连通性';
     this.addLog(
       LogLevel.INFO,
       '分流探测',
-      `#${sessionId} 首次连接探测 -> ${displayTarget}:${targetPort} [源端口:${srcPort}] | 开始本地可达性检测 (${probeMethod})`
+      `#${sessionId} 首次连接探测 -> ${displayTarget}:${targetPort} [源端口:${srcPort}] | 开始 TCP 端口可达性探测`
     );
 
-    // Step 1: Test local reachability first (TCP + HTTP/HTTPS L7 check)
+    // Step 1: First-time connection tests TCP port reachability only;
+    // formal access validation decides whether live traffic succeeds locally.
     try {
-      let probeDetail = probeMethod;
-      if (LocalProbeEvaluator.isHttpPort(targetPort)) {
-        probeDetail = await this.probeHttpReachable(targetHost, targetPort);
-      } else if (LocalProbeEvaluator.isHttpsPort(targetPort) && domain !== null) {
-        probeDetail = await this.probeHttpsReachable(targetHost, domain, targetPort, resolvedIpInt);
-      }
-      const localStream = await this.openDirectStream(targetHost, targetPort, 2500);
+      const localStream = await this.openDirectStream(targetHost, targetPort, LOCAL_PROBE_TIMEOUT_MS);
       this.probeCache.set(cacheKey, 'LOCAL_DIRECT');
       resolveInflight('LOCAL_DIRECT');
       this.inflightProbes.delete(cacheKey);
@@ -2089,56 +2135,58 @@ export class PcProxyEngine extends EventEmitter {
       this.autoRuleUpdates.push({
         pattern: cacheKey,
         action: RoutingRuleAction.DIRECT,
-        note: `首次探测: 本地可达 (${probeDetail})`,
+        note: '首次探测: 本地端口可达（待正式访问验证）',
         updatedAtMillis: Date.now(),
       });
       this.addLog(
         LogLevel.PROTOCOL,
         '分流探测',
-        `#${sessionId} 首次探测结果 -> ${displayTarget}:${targetPort} | 本地可达 (${probeDetail})，自动添加本地直连规则`
+        `#${sessionId} 首次探测结果 -> ${displayTarget}:${targetPort} | 本地端口可达，先走本地直连（正式访问异常将自动转远程）`
       );
       return {
         stream: localStream,
         outcome: RouteOutcome.AUTO_LOCAL,
-        routeReason: `首次探测本地可达 (${probeDetail})`,
+        routeReason: '首次探测本地端口可达，走本地直连验证',
       };
     } catch (localErr) {
       const reason = this.describeProbeException(localErr);
       this.addLog(
         LogLevel.INFO,
         '分流探测',
-        `#${sessionId} 本地探测不可达 -> ${displayTarget}:${targetPort} | 原因: ${reason} -> 尝试远程节点 (${protoName} ${endpoint})`
+        `#${sessionId} 本地端口不可达 -> ${displayTarget}:${targetPort} | 原因: ${reason} -> 尝试远程节点 (${protoName} ${endpoint})`
       );
       try {
         const remoteStream = await this.openUpstreamProxyStream(targetHost, targetPort);
-        this.markRemoteProxyLocked(targetHost, cacheKey);
         resolveInflight('REMOTE_PROXY');
         this.inflightProbes.delete(cacheKey);
         this.recordRoute(targetHost, resolvedIp, targetPort, RouteOutcome.AUTO_PROXY);
-        this.autoRuleUpdates.push({
-          pattern: cacheKey,
-          action: RoutingRuleAction.PROXY,
-          note: `探测本地不可达(${reason}) · 已锁定强制远程转发`,
-          updatedAtMillis: Date.now(),
-        });
         this.addLog(
-          LogLevel.PROTOCOL,
+          LogLevel.INFO,
           '分流探测',
-          `#${sessionId} 首次探测结果 -> ${displayTarget}:${targetPort} | ${reason}，远程建连成功并锁定为强制远程转发（再次访问不再重测）`
+          `#${sessionId} 首次探测结果 -> ${displayTarget}:${targetPort} | ${reason}，已建立远程转发通道（待远程访问验证成功后锁定规则）`
         );
         return {
           stream: remoteStream,
           outcome: RouteOutcome.AUTO_PROXY,
-          routeReason: `首次探测本地不可达 (${reason})，切换远程转发`,
+          routeReason: `首次探测本地不可达 (${reason})，尝试远程转发验证`,
+          pendingRemoteVerification: true,
+          pendingRemoteNote: `首次探测本地不可达(${reason})`,
         };
       } catch (remoteErr) {
+        this.probeCache.delete(cacheKey);
         resolveInflight(null);
         this.inflightProbes.delete(cacheKey);
+        this.autoRuleUpdates.push({
+          pattern: cacheKey,
+          action: RoutingRuleAction.AUTO,
+          note: `本地(${reason})与服务端均不可达，下次仍先走本地探测`,
+          updatedAtMillis: Date.now(),
+        });
         this.recordRoute(targetHost, resolvedIp, targetPort, RouteOutcome.AUTO_FALLBACK_LOCAL);
         this.addLog(
           LogLevel.WARN,
           '分流探测',
-          `#${sessionId} 首次探测失败 -> ${displayTarget}:${targetPort} | ${reason} 且服务端(${endpoint})不可达，本次未写入规则（下次访问将重试）`
+          `#${sessionId} 首次探测失败 -> ${displayTarget}:${targetPort} | ${reason} 且服务端(${endpoint})不可达，未锁定远程规则（下次访问仍先走本地探测）`
         );
         throw remoteErr;
       }

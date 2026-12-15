@@ -421,6 +421,38 @@ export const LocalProbeEvaluator = {
     return tcpConnected && this.isConnectionResetThrowable(err);
   },
 
+  parseHttpStatusAndLocationFromBytes(bytes: Uint8Array): {
+    code: number | null;
+    location: string | null;
+  } {
+    if (bytes.length === 0) return { code: null, location: null };
+    let text = '';
+    for (let i = 0; i < bytes.length; i += 1) {
+      text += String.fromCharCode(bytes[i]);
+    }
+    const lines = text.split(/\r?\n/);
+    const statusLine = lines.find((line) => line.trim().length > 0);
+    const code = this.parseHttpStatusCode(statusLine);
+    if (code === null) return { code: null, location: null };
+    const locationLine = lines.find((line) => line.toLowerCase().startsWith('location:'));
+    const location = locationLine
+      ? locationLine.slice(locationLine.indexOf(':') + 1).trim()
+      : null;
+    return { code, location };
+  },
+
+  describeUnreachableHttpResponse(bytes: Uint8Array): string | null {
+    const { code, location } = this.parseHttpStatusAndLocationFromBytes(bytes);
+    if (code === null) return null;
+    if (this.isBlockedOrUnreachableHttpStatus(code)) {
+      return `本地返回异常 HTTP ${code}`;
+    }
+    if (this.isLoopbackHijackRedirect(code, location)) {
+      return `本地返回重定向劫持 (${code})`;
+    }
+    return null;
+  },
+
   buildHeadProbeRequest(hostHeader: string): string {
     return [
       'HEAD / HTTP/1.1',
