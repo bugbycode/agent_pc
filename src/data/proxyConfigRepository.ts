@@ -443,6 +443,17 @@ export class ProxyConfigRepository {
     if (rule.action === RoutingRuleAction.PROXY && rule.autoDetected) {
       return { ...rule, autoDetected: false };
     }
+    if (
+      rule.autoDetected &&
+      rule.action === RoutingRuleAction.DIRECT &&
+      rule.note.includes('待正式访问验证')
+    ) {
+      return {
+        ...rule,
+        action: RoutingRuleAction.AUTO,
+        note: '待重新探测验证',
+      };
+    }
     return rule;
   }
 

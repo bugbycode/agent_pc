@@ -40,7 +40,8 @@ const MAX_ROUTE_RECORDS = 120;
 const MAX_REPLAY_BUFFER_BYTES = 32 * 1024;
 const LOCAL_PROBE_TIMEOUT_MS = 2200;
 const LOCAL_CONNECT_TIMEOUT_MS = 5000;
-const LOCAL_FIRST_RESPONSE_TIMEOUT_MS = 6000;
+const LOCAL_TLS_FIRST_RESPONSE_TIMEOUT_MS = 2500;
+const LOCAL_FIRST_RESPONSE_TIMEOUT_MS = 4000;
 
 class LocalHttpUnreachableException extends Error {
   constructor(message: string) {
@@ -83,6 +84,8 @@ interface RoutedStreamResult {
   resolvedIp: string;
   routeReason: string;
   canAutoFailoverOnReset: boolean;
+  pendingLocalVerification?: boolean;
+  pendingLocalDetail?: string;
   pendingRemoteVerification?: boolean;
   pendingRemoteNote?: string;
 }
@@ -1197,6 +1200,7 @@ export class PcProxyEngine extends EventEmitter {
     let activeUpstream: Duplex = routed.stream;
     let currentOutcomeLabel = ROUTE_OUTCOME_META[routed.outcome].label;
     let allowFailover = routed.canAutoFailoverOnReset;
+    let pendingLocalVerification = routed.pendingLocalVerification ?? false;
     let pendingRemoteVerification = routed.pendingRemoteVerification ?? false;
     let pendingRemoteNote = routed.pendingRemoteNote ?? '';
     let upstreamBytesRead = 0;
@@ -1208,6 +1212,7 @@ export class PcProxyEngine extends EventEmitter {
     let failoverInProgress = false;
     let firstClientWriteStarted = false;
     let firstResponseTimedOut = false;
+    let timedOutAfterMs = LOCAL_FIRST_RESPONSE_TIMEOUT_MS;
     let firstResponseWatchdog: NodeJS.Timeout | null = null;
     const initialClientChunks: Buffer[] = [];
     let bufferedClientBytes = 0;
@@ -1220,10 +1225,17 @@ export class PcProxyEngine extends EventEmitter {
       }
     };
 
-    const armWatchdogIfNeeded = () => {
+    const armWatchdogIfNeeded = (firstChunk: Buffer) => {
       if (firstClientWriteStarted || !allowFailover || upstreamBytesRead !== 0 || closed) return;
       firstClientWriteStarted = true;
       clearWatchdog();
+      const isTlsClientHello =
+        firstChunk.length >= 3 && firstChunk[0] === 0x16 && firstChunk[1] === 0x03;
+      const waitMs =
+        isTlsClientHello || LocalProbeEvaluator.isHttpsPort(targetPort)
+          ? LOCAL_TLS_FIRST_RESPONSE_TIMEOUT_MS
+          : LOCAL_FIRST_RESPONSE_TIMEOUT_MS;
+      timedOutAfterMs = waitMs;
       firstResponseWatchdog = setTimeout(() => {
         firstResponseWatchdog = null;
         if (allowFailover && upstreamBytesRead === 0 && !closed && !clientEnded) {
@@ -1232,7 +1244,7 @@ export class PcProxyEngine extends EventEmitter {
             activeUpstream.destroy();
           }
         }
-      }, LOCAL_FIRST_RESPONSE_TIMEOUT_MS);
+      }, waitMs);
     };
 
     const recordReplayChunk = (chunk: Buffer) => {
@@ -1253,7 +1265,7 @@ export class PcProxyEngine extends EventEmitter {
         return;
       }
       recordReplayChunk(chunk);
-      armWatchdogIfNeeded();
+      armWatchdogIfNeeded(chunk);
       this.bytesUp += chunk.length;
       clientBytesSent += chunk.length;
       sessionBytesUp += chunk.length;
@@ -1297,7 +1309,7 @@ export class PcProxyEngine extends EventEmitter {
         let earlyLocalFailureReason: string | null = null;
         if (allowFailover && upstreamBytesRead === 0 && !closed) {
           if (firstResponseTimedOut) {
-            earlyLocalFailureReason = `本地等待首包响应超时 (${LOCAL_FIRST_RESPONSE_TIMEOUT_MS / 1000}s)`;
+            earlyLocalFailureReason = `本地等待首包响应超时 (${formatElapsedMs(timedOutAfterMs)})`;
           } else if (failure instanceof LocalHttpUnreachableException) {
             earlyLocalFailureReason = failure.message || '本地返回异常 HTTP 状态';
           } else if (failure !== null && LocalProbeEvaluator.isConnectionResetThrowable(failure)) {
@@ -1313,6 +1325,7 @@ export class PcProxyEngine extends EventEmitter {
 
         if (earlyLocalFailureReason !== null) {
           allowFailover = false;
+          pendingLocalVerification = false;
           failoverInProgress = true;
           if (!client.destroyed) client.pause();
           if (!stream.destroyed) stream.destroy();
@@ -1460,14 +1473,24 @@ export class PcProxyEngine extends EventEmitter {
         }
 
         clearWatchdog();
-        if (upstreamBytesRead === 0 && pendingRemoteVerification) {
-          pendingRemoteVerification = false;
-          this.confirmRemoteProxyLocked(
-            sessionId,
-            routed.targetLabel,
-            routed.cacheKey,
-            pendingRemoteNote
-          );
+        if (upstreamBytesRead === 0) {
+          if (allowFailover && pendingLocalVerification) {
+            pendingLocalVerification = false;
+            this.confirmLocalDirectVerified(
+              sessionId,
+              routed.cacheKey,
+              routed.pendingLocalDetail ?? ''
+            );
+          }
+          if (pendingRemoteVerification) {
+            pendingRemoteVerification = false;
+            this.confirmRemoteProxyLocked(
+              sessionId,
+              routed.targetLabel,
+              routed.cacheKey,
+              pendingRemoteNote
+            );
+          }
         }
 
         upstreamBytesRead += chunk.length;
@@ -1715,8 +1738,11 @@ export class PcProxyEngine extends EventEmitter {
         `#${sessionId} 免探测连接 -> ${displayTarget}:${targetPort} [源端口:${srcPort}] | ${reason}`
       );
       const allowDirectResetFailover = allowAutoResetFailover && bestRule?.autoDetected === true;
+      const connectTimeout = allowDirectResetFailover
+        ? LOCAL_PROBE_TIMEOUT_MS
+        : LOCAL_CONNECT_TIMEOUT_MS;
       try {
-        const stream = await this.openDirectStream(targetHost, targetPort, LOCAL_CONNECT_TIMEOUT_MS);
+        const stream = await this.openDirectStream(targetHost, targetPort, connectTimeout);
         this.recordRoute(targetHost, resolvedIp, targetPort, RouteOutcome.RULE_DIRECT);
         return {
           stream,
@@ -1791,9 +1817,34 @@ export class PcProxyEngine extends EventEmitter {
       canAutoFailoverOnReset:
         probeRes.outcome === RouteOutcome.AUTO_LOCAL ||
         probeRes.outcome === RouteOutcome.AUTO_FALLBACK_LOCAL,
+      pendingLocalVerification: probeRes.pendingLocalVerification,
+      pendingLocalDetail: probeRes.pendingLocalDetail,
       pendingRemoteVerification: probeRes.pendingRemoteVerification,
       pendingRemoteNote: probeRes.pendingRemoteNote,
     };
+  }
+
+  private confirmLocalDirectVerified(sessionId: number, cacheKey: string, detail: string) {
+    if (this.probeCache.get(cacheKey) === 'REMOTE_PROXY') {
+      return;
+    }
+    if (this.probeCache.has(cacheKey)) {
+      return;
+    }
+    this.probeCache.set(cacheKey, 'LOCAL_DIRECT');
+    const cleanDetail = detail.trim();
+    const note = cleanDetail ? `正式访问本地直连正常 (${cleanDetail})` : '正式访问本地直连正常';
+    this.addLog(
+      LogLevel.PROTOCOL,
+      '分流探测',
+      `#${sessionId} 正式访问本地直连成功 -> ${cacheKey} | 已记录本地直连规则`
+    );
+    this.autoRuleUpdates.push({
+      pattern: cacheKey,
+      action: RoutingRuleAction.DIRECT,
+      note,
+      updatedAtMillis: Date.now(),
+    });
   }
 
   private confirmRemoteProxyLocked(
@@ -1802,7 +1853,11 @@ export class PcProxyEngine extends EventEmitter {
     cacheKey: string,
     reasonNote: string
   ) {
+    const alreadyLocked = this.probeCache.get(cacheKey) === 'REMOTE_PROXY';
     this.markRemoteProxyLocked(targetLabel, cacheKey);
+    if (alreadyLocked) {
+      return;
+    }
     const detail = reasonNote.trim() || '远程转发验证通过';
     this.addLog(
       LogLevel.PROTOCOL,
@@ -1905,16 +1960,22 @@ export class PcProxyEngine extends EventEmitter {
     stream: Duplex;
     outcome: RouteOutcome;
     routeReason: string;
+    pendingLocalVerification?: boolean;
+    pendingLocalDetail?: string;
     pendingRemoteVerification?: boolean;
     pendingRemoteNote?: string;
   }> {
+    const alreadyVerified = this.probeCache.get(cacheKey) === 'LOCAL_DIRECT';
+    const connectTimeout = alreadyVerified ? LOCAL_CONNECT_TIMEOUT_MS : LOCAL_PROBE_TIMEOUT_MS;
     try {
-      const stream = await this.openDirectStream(targetHost, targetPort, LOCAL_CONNECT_TIMEOUT_MS);
+      const stream = await this.openDirectStream(targetHost, targetPort, connectTimeout);
       this.recordRoute(targetHost, resolvedIp, targetPort, RouteOutcome.AUTO_LOCAL);
       return {
         stream,
         outcome: RouteOutcome.AUTO_LOCAL,
-        routeReason: `${prefix} · 免探测本地直连`,
+        routeReason: alreadyVerified ? `${prefix} · 免探测本地直连` : `${prefix} · 先走本地直连`,
+        pendingLocalVerification: !alreadyVerified,
+        pendingLocalDetail: alreadyVerified ? '' : '端口可达',
       };
     } catch (localErr) {
       const failReason = this.describeProbeException(localErr);
@@ -2005,6 +2066,8 @@ export class PcProxyEngine extends EventEmitter {
     stream: Duplex;
     outcome: RouteOutcome;
     routeReason: string;
+    pendingLocalVerification?: boolean;
+    pendingLocalDetail?: string;
     pendingRemoteVerification?: boolean;
     pendingRemoteNote?: string;
   }> {
@@ -2128,25 +2191,20 @@ export class PcProxyEngine extends EventEmitter {
     // formal access validation decides whether live traffic succeeds locally.
     try {
       const localStream = await this.openDirectStream(targetHost, targetPort, LOCAL_PROBE_TIMEOUT_MS);
-      this.probeCache.set(cacheKey, 'LOCAL_DIRECT');
       resolveInflight('LOCAL_DIRECT');
       this.inflightProbes.delete(cacheKey);
       this.recordRoute(targetHost, resolvedIp, targetPort, RouteOutcome.AUTO_LOCAL);
-      this.autoRuleUpdates.push({
-        pattern: cacheKey,
-        action: RoutingRuleAction.DIRECT,
-        note: '首次探测: 本地端口可达（待正式访问验证）',
-        updatedAtMillis: Date.now(),
-      });
       this.addLog(
-        LogLevel.PROTOCOL,
+        LogLevel.INFO,
         '分流探测',
-        `#${sessionId} 首次探测结果 -> ${displayTarget}:${targetPort} | 本地端口可达，先走本地直连（正式访问异常将自动转远程）`
+        `#${sessionId} 首次探测结果 -> ${displayTarget}:${targetPort} | 本地端口可达，先走本地直连（待正式访问验证）`
       );
       return {
         stream: localStream,
         outcome: RouteOutcome.AUTO_LOCAL,
-        routeReason: '首次探测本地端口可达，走本地直连验证',
+        routeReason: '首次探测本地端口可达，先走本地直连',
+        pendingLocalVerification: true,
+        pendingLocalDetail: '端口可达',
       };
     } catch (localErr) {
       const reason = this.describeProbeException(localErr);
