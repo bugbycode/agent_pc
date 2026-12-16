@@ -75,6 +75,7 @@ export function useProxyViewModel(options: {
 
   const pollTimerRef = useRef<number | null>(null);
   const autoConnectRanRef = useRef(false);
+  const transitionSeqRef = useRef(0);
 
   const activeServer = useMemo(
     () => servers.find((s) => s.id === activeServerId) ?? servers[0] ?? null,
@@ -95,6 +96,7 @@ export function useProxyViewModel(options: {
   }, []);
 
   const syncOnceFromDaemon = useCallback(async () => {
+    const seqAtStart = transitionSeqRef.current;
     const snap = await fetchDaemonStatus();
     if (!snap || !snap.ok) return null;
 
@@ -111,7 +113,9 @@ export function useProxyViewModel(options: {
       void pushDaemonConfig(proxyConfigRepository.getSettings(), latestRules);
     }
 
-    ProxyTelemetryBus.syncFromDaemon(snap.traffic, snap.logs, snap.routeRecords, snap.tunnels);
+    if (seqAtStart === transitionSeqRef.current) {
+      ProxyTelemetryBus.syncFromDaemon(snap.traffic, snap.logs, snap.routeRecords, snap.tunnels);
+    }
     return snap;
   }, []);
 
@@ -142,6 +146,7 @@ export function useProxyViewModel(options: {
   }, [stopStatusPolling, syncOnceFromDaemon]);
 
   const stopTunnel = useCallback(async () => {
+    transitionSeqRef.current += 1;
     await stopDaemonTunnel();
     await syncOnceFromDaemon();
     ProxyTelemetryBus.setDisconnected(null);
@@ -149,6 +154,7 @@ export function useProxyViewModel(options: {
 
   const startTunnelWithProfile = useCallback(
     async (profile: ProxyServerProfile) => {
+      transitionSeqRef.current += 1;
       const endpoint = getServerEndpoint(profile);
       const protoMeta = PROXY_PROTOCOL_META[profile.protocol];
       const currentSettings = proxyConfigRepository.getSettings();
@@ -171,11 +177,6 @@ export function useProxyViewModel(options: {
       }
 
       startStatusPolling();
-
-      const handshake = await testServerHandshake(profile, 4000);
-      if (handshake.ok && handshake.latencyMs) {
-        setServers(proxyConfigRepository.updateServerLatency(profile.id, handshake.latencyMs));
-      }
     },
     [startStatusPolling, syncOnceFromDaemon]
   );
@@ -328,12 +329,16 @@ export function useProxyViewModel(options: {
   const handleTestServerHandshake = useCallback(
     async (profile: ProxyServerProfile) => {
       setTestingServerIds((prev) => new Set(prev).add(profile.id));
-      const result = await testServerHandshake(profile, 5000);
-      setTestingServerIds((prev) => {
-        const next = new Set(prev);
-        next.delete(profile.id);
-        return next;
-      });
+      let result: Awaited<ReturnType<typeof testServerHandshake>>;
+      try {
+        result = await testServerHandshake(profile, 5000);
+      } finally {
+        setTestingServerIds((prev) => {
+          const next = new Set(prev);
+          next.delete(profile.id);
+          return next;
+        });
+      }
 
       if (result.ok) {
         const latency = result.latencyMs ?? 1;

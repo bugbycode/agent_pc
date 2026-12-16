@@ -19,19 +19,20 @@ export async function enableOsSystemProxy(
       const regKey = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
       await execFileAsync('reg', ['add', regKey, '/v', 'ProxyEnable', '/t', 'REG_DWORD', '/d', '1', '/f']);
       await execFileAsync('reg', ['add', regKey, '/v', 'ProxyServer', '/t', 'REG_SZ', '/d', `${host}:${port}`, '/f']);
-      if (bypassLan) {
-        await execFileAsync('reg', [
-          'add',
-          regKey,
-          '/v',
-          'ProxyOverride',
-          '/t',
-          'REG_SZ',
-          '/d',
-          '<local>;localhost;127.*;10.*;172.16.*;192.168.*',
-          '/f',
-        ]);
-      }
+      const overrideValue = bypassLan
+        ? '<local>;localhost;127.*;10.*;172.16.*;192.168.*'
+        : '<local>;localhost;127.*';
+      await execFileAsync('reg', [
+        'add',
+        regKey,
+        '/v',
+        'ProxyOverride',
+        '/t',
+        'REG_SZ',
+        '/d',
+        overrideValue,
+        '/f',
+      ]);
       return { applied: true, detail: `已设置 Windows 系统代理 (${host}:${port})` };
     }
 
@@ -42,6 +43,10 @@ export async function enableOsSystemProxy(
         .map((line) => line.trim())
         .filter((line) => line.length > 0 && !line.startsWith('An asterisk') && !line.startsWith('*'));
 
+      const bypassDomains = bypassLan
+        ? ['localhost', '127.0.0.1', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16']
+        : ['localhost', '127.0.0.1'];
+
       for (const service of services) {
         await execFileAsync('networksetup', ['-setwebproxy', service, host, String(port)]).catch(() => {});
         await execFileAsync('networksetup', ['-setsecurewebproxy', service, host, String(port)]).catch(() => {});
@@ -49,17 +54,9 @@ export async function enableOsSystemProxy(
         await execFileAsync('networksetup', ['-setwebproxystate', service, 'on']).catch(() => {});
         await execFileAsync('networksetup', ['-setsecurewebproxystate', service, 'on']).catch(() => {});
         await execFileAsync('networksetup', ['-setsocksfirewallproxystate', service, 'on']).catch(() => {});
-        if (bypassLan) {
-          await execFileAsync('networksetup', [
-            '-setproxybypassdomains',
-            service,
-            'localhost',
-            '127.0.0.1',
-            '10.0.0.0/8',
-            '172.16.0.0/12',
-            '192.168.0.0/16',
-          ]).catch(() => {});
-        }
+        await execFileAsync('networksetup', ['-setproxybypassdomains', service, ...bypassDomains]).catch(
+          () => {}
+        );
       }
       return { applied: true, detail: `已设置 macOS 系统代理 (${host}:${port})` };
     }

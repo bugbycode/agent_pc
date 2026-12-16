@@ -138,10 +138,9 @@ class MtlsVirtualStream extends Duplex {
   }
 
   _final(callback: (error?: Error | null) => void) {
-    if (!this.remoteClosed && !this.localClosed) {
-      this.localClosed = true;
-      this.onLocalClose();
-    }
+    // BugByCode mux protocol has no half-close frame (CLOSE_CONNECTION closes both directions).
+    // Match Android MtlsMuxTunnelClient (no-op shutdownOutput): keep readable open for response data
+    // until remote CLOSE_CONNECTION arrives or _destroy() tears down the session.
     callback();
   }
 
@@ -159,14 +158,18 @@ class MtlsVirtualStream extends Duplex {
     if (err) {
       this.destroy(err);
     } else {
+      // Only push EOF; calling destroy() immediately would discard buffered unread chunks.
       this.push(null);
-      this.destroy();
+      if (!this.writableEnded) {
+        this.end();
+      }
     }
   }
 }
 
 export class MtlsMuxChannel {
   private socket: tls.TLSSocket | null = null;
+  private connectingSocket: tls.TLSSocket | null = null;
   private activeGen = 0;
   private createdAtMs = Date.now();
   private recvBuffer = Buffer.alloc(0);
@@ -368,64 +371,76 @@ export class MtlsMuxChannel {
       return new Promise<{ tlsProtocol: string | null }>((resolve, reject) => {
         let settled = false;
         const myGen = ++this.activeGen;
-        const sock = tls.connect(options, () => {
-          if (settled || this.shutdownFlag) {
-            sock.destroy();
-            if (!settled) {
-              settled = true;
-              reject(new Error('mTLS tunnel client is shut down'));
+        let sock: tls.TLSSocket;
+        try {
+          sock = tls.connect(options, () => {
+            if (settled || this.shutdownFlag || myGen !== this.activeGen) {
+              if (this.connectingSocket === sock) this.connectingSocket = null;
+              sock.destroy();
+              if (!settled) {
+                settled = true;
+                reject(new Error(this.shutdownFlag ? 'mTLS tunnel client is shut down' : 'mTLS 握手被新连接或重连中断'));
+              }
+              return;
             }
-            return;
-          }
-          settled = true;
-          sock.setTimeout(0);
-          sock.setKeepAlive(true);
-          this.socket = sock;
-          this.closed = false;
-          const now = Date.now();
-          this.createdAtMs = now;
-          this.lastWriteMs = now;
-          this.lastReadMs = now;
-          this.lastHeartbeatEnqueueMs = now;
+            settled = true;
+            if (this.connectingSocket === sock) this.connectingSocket = null;
+            sock.setTimeout(0);
+            sock.setKeepAlive(true);
+            this.socket = sock;
+            this.closed = false;
+            const now = Date.now();
+            this.createdAtMs = now;
+            this.lastWriteMs = now;
+            this.lastReadMs = now;
+            this.lastHeartbeatEnqueueMs = now;
 
-          const tlsProtocol = sock.getProtocol() ?? '';
-          this.sink.onLog(
-            LogLevel.INFO,
-            'mTLS',
-            `[${nodeName}] mTLS 双向 SSL 握手成功 -> ${endpoint} (${tlsProtocol || 'TLSv1.3'})`
-          );
-
-          this.sendHeartbeat();
-          this.sink.onLog(
-            LogLevel.PROTOCOL,
-            'mTLS',
-            `[${nodeName}] mTLS 复用隧道已就绪，已向 ${endpoint} 发送初始心跳 (20s 心跳 / 60s 读超时重连)`
-          );
-          if (this.publishTunnelTelemetry) {
-            this.sink.setTunnelConnected(
-              this.profile,
-              tlsProtocol,
-              '服务端隧道已连接 · 20s 心跳保活中'
+            const tlsProtocol = sock.getProtocol() ?? '';
+            this.sink.onLog(
+              LogLevel.INFO,
+              'mTLS',
+              `[${nodeName}] mTLS 双向 SSL 握手成功 -> ${endpoint} (${tlsProtocol || 'TLSv1.3'})`
             );
-          }
-          this.startHeartbeat(myGen);
-          resolve({ tlsProtocol });
-        });
+
+            this.sendHeartbeat();
+            this.sink.onLog(
+              LogLevel.PROTOCOL,
+              'mTLS',
+              `[${nodeName}] mTLS 复用隧道已就绪，已向 ${endpoint} 发送初始心跳 (20s 心跳 / 60s 读超时重连)`
+            );
+            if (this.publishTunnelTelemetry) {
+              this.sink.setTunnelConnected(
+                this.profile,
+                tlsProtocol,
+                '服务端隧道已连接 · 20s 心跳保活中'
+              );
+            }
+            this.startHeartbeat(myGen);
+            resolve({ tlsProtocol });
+          });
+        } catch (err) {
+          reject(err instanceof Error ? err : new Error('加载客户端证书失败'));
+          return;
+        }
+
+        this.connectingSocket = sock;
 
         sock.setTimeout(timeoutMs, () => {
           if (!settled) {
             settled = true;
+            if (this.connectingSocket === sock) this.connectingSocket = null;
             sock.destroy();
             reject(new Error('mTLS 双向握手超时'));
           }
         });
 
         sock.on('data', (chunk) => {
-          if (myGen === this.activeGen) {
+          if (myGen === this.activeGen && this.socket === sock) {
             this.handleInboundData(chunk);
           }
         });
         sock.on('error', (err) => {
+          if (this.connectingSocket === sock) this.connectingSocket = null;
           if (!settled) {
             settled = true;
             reject(new Error(err.message || 'mTLS 握手失败'));
@@ -435,7 +450,11 @@ export class MtlsMuxChannel {
           }
         });
         sock.on('close', () => {
-          if (settled && myGen === this.activeGen && this.socket === sock) {
+          if (this.connectingSocket === sock) this.connectingSocket = null;
+          if (!settled) {
+            settled = true;
+            reject(new Error('mTLS 握手期间连接关闭'));
+          } else if (settled && myGen === this.activeGen && this.socket === sock) {
             this.closeAll('mTLS 通道已关闭');
           }
         });
@@ -576,7 +595,11 @@ export class MtlsMuxChannel {
           const stream = this.activeStreams.get(frame.token);
           if (stream) {
             this.activeStreams.delete(frame.token);
-            stream.closeFromRemote(new Error(`服务端拒绝目标建连 (${target})`));
+            if (pending) {
+              stream.closeFromRemote();
+            } else {
+              stream.closeFromRemote(new Error(`服务端拒绝目标建连 (${target})`));
+            }
           }
         } else if (frame.type === FrameType.TRANSFER_DATA) {
           const stream = this.activeStreams.get(frame.token);
@@ -711,12 +734,18 @@ export class MtlsMuxChannel {
   }
 
   closeAll(reason: string) {
-    if (this.closed && !this.socket) return;
+    if (this.closed && !this.socket && !this.connectingSocket) return;
     this.closed = true;
+    this.activeGen += 1;
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
     }
+
+    if (this.connectingSocket && !this.connectingSocket.destroyed) {
+      this.connectingSocket.destroy();
+    }
+    this.connectingSocket = null;
 
     const hadTransport = this.socket !== null;
     if (this.socket && !this.socket.destroyed) {
@@ -735,13 +764,18 @@ export class MtlsMuxChannel {
     }
 
     const brokenErr = new Error(`服务端隧道已关闭重连: ${reason}`);
+    const pendingTokens = new Set<string>(this.pendingConnects.keys());
     for (const [, pending] of this.pendingConnects) {
       clearTimeout(pending.timer);
       pending.reject(brokenErr);
     }
     this.pendingConnects.clear();
-    for (const [, stream] of this.activeStreams) {
-      stream.closeFromRemote(brokenErr);
+    for (const [token, stream] of this.activeStreams) {
+      if (pendingTokens.has(token)) {
+        stream.closeFromRemote();
+      } else {
+        stream.closeFromRemote(brokenErr);
+      }
     }
     this.activeStreams.clear();
     this.streamTargets.clear();

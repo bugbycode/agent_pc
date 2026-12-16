@@ -23,13 +23,14 @@ import {
 } from '../model/proxyModels.js';
 import { parseIpv4OrNull } from '../proxy/ipPacketCodec.js';
 import { LocalProbeEvaluator, RoutingRuleMatcher } from '../proxy/routingEngine.js';
-import { HANDSHAKE_TIMEOUT_MS, MtlsMuxChannel, pcTunnelManager } from './pcTunnelManager.js';
+import { pcTunnelManager } from './pcTunnelManager.js';
 import { disableOsSystemProxy, enableOsSystemProxy } from './systemProxy.js';
 
 const LOCAL_PROXY_HOST = '127.0.0.1';
 const LOCAL_PROXY_PORT = 10808;
 const MAX_LOGS = 2000;
 const MAX_ROUTE_RECORDS = 120;
+const MAX_ACTIVE_TCP_SESSIONS = 256;
 const MAX_REPLAY_BUFFER_BYTES = 32 * 1024;
 const LOCAL_PROBE_TIMEOUT_MS = 1800;
 const LOCAL_CONNECT_TIMEOUT_MS = 5000;
@@ -268,7 +269,6 @@ async function openUpstreamHttpConnect(
 
 export class PcProxyEngine extends EventEmitter {
   private server: net.Server | null = null;
-  private mtlsChannel: MtlsMuxChannel | null = null;
   private activeProfile: ProxyServerProfile | null = null;
   private settings: ProxySettings = { ...DEFAULT_PROXY_SETTINGS };
   private rules: RoutingRule[] = [];
@@ -292,11 +292,21 @@ export class PcProxyEngine extends EventEmitter {
   private rateTimer: NodeJS.Timeout | null = null;
   private activeSockets = new Set<net.Socket>();
   private activeSessions = new Set<ActiveSessionControl>();
+  private lifecycleQueue: Promise<unknown> = Promise.resolve();
   private readonly tunnelClosedListener = (serverId: string, reason: string) => {
     if (this.activeProfile?.id === serverId) {
       this.closeProxyNodeSessions(reason);
     }
   };
+
+  private enqueueLifecycle<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.lifecycleQueue.then(fn, fn);
+    this.lifecycleQueue = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  }
 
   getStatusSnapshot() {
     return {
@@ -476,12 +486,20 @@ export class PcProxyEngine extends EventEmitter {
     }
   }
 
-  async start(
+  start(
     profile: ProxyServerProfile,
     settings: ProxySettings,
     rules: RoutingRule[]
   ): Promise<{ ok: boolean; error?: string }> {
-    await this.stop(true);
+    return this.enqueueLifecycle(() => this.startInternal(profile, settings, rules));
+  }
+
+  private async startInternal(
+    profile: ProxyServerProfile,
+    settings: ProxySettings,
+    rules: RoutingRule[]
+  ): Promise<{ ok: boolean; error?: string }> {
+    await this.stopInternal(true);
 
     this.activeProfile = profile;
     this.settings = settings;
@@ -512,12 +530,24 @@ export class PcProxyEngine extends EventEmitter {
     try {
       pcTunnelManager.registerTunnelClosedListener(this.tunnelClosedListener);
       if (profile.protocol === ProxyProtocol.MTLS_MUX) {
+        if (!profile.clientCertBase64) {
+          throw new Error('请先导入客户端证书 (.p12 / .pfx / .bks)');
+        }
+        const pfx = Buffer.from(profile.clientCertBase64, 'base64');
+        if (pfx.length >= 4) {
+          const bksVersion = pfx.readUInt32BE(0);
+          if ((bksVersion === 1 || bksVersion === 2) && pfx[0] !== 0x30) {
+            throw new Error(
+              'PC 桌面端基于 OpenSSL，不支持直接加载 Android .bks 证书，请在节点配置中改用 PKCS12 (.p12 / .pfx) 客户端证书'
+            );
+          }
+        }
         const channel = pcTunnelManager.borrowActiveMuxChannel(profile);
         if (!channel) {
           throw new Error('请先导入客户端证书 (.p12 / .pfx / .bks)');
         }
-        await channel.connect(HANDSHAKE_TIMEOUT_MS);
-        this.mtlsChannel = channel;
+        // Do not block traffic capture startup on remote mTLS handshake; let background loop connect.
+        channel.wakeUpReconnect();
       } else {
         pcTunnelManager.borrowActiveMuxChannel(profile);
       }
@@ -547,7 +577,7 @@ export class PcProxyEngine extends EventEmitter {
     } catch (err) {
       const msg = err instanceof Error ? err.message : '启动代理失败';
       this.addLog(LogLevel.ERROR, 'VPN', msg);
-      await this.stop(true);
+      await this.stopInternal(true);
       this.traffic = {
         ...this.traffic,
         status: ConnectionStatus.ERROR,
@@ -558,19 +588,45 @@ export class PcProxyEngine extends EventEmitter {
     }
   }
 
-  private startLocalListener(): Promise<void> {
-    return new Promise((resolve, reject) => {
-      const srv = net.createServer((clientSocket) => {
-        this.activeSockets.add(clientSocket);
-        clientSocket.on('close', () => this.activeSockets.delete(clientSocket));
-        this.handleLocalClient(clientSocket);
-      });
-      srv.on('error', (err) => reject(err));
-      srv.listen(LOCAL_PROXY_PORT, LOCAL_PROXY_HOST, () => {
-        this.server = srv;
-        resolve();
-      });
-    });
+  private async startLocalListener(): Promise<void> {
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const srv = net.createServer({ allowHalfOpen: true }, (clientSocket) => {
+            if (this.activeSessions.size >= MAX_ACTIVE_TCP_SESSIONS) {
+              clientSocket.destroy();
+              return;
+            }
+            this.activeSockets.add(clientSocket);
+            clientSocket.on('close', () => this.activeSockets.delete(clientSocket));
+            this.handleLocalClient(clientSocket);
+          });
+          const onListenError = (err: Error) => {
+            reject(err);
+          };
+          srv.once('error', onListenError);
+          srv.listen({ port: LOCAL_PROXY_PORT, host: LOCAL_PROXY_HOST }, () => {
+            srv.removeListener('error', onListenError);
+            srv.on('error', (err) => {
+              this.addLog(LogLevel.WARN, 'ENGINE', `本地代理监听异常: ${err.message}`);
+            });
+            this.server = srv;
+            resolve();
+          });
+        });
+        return;
+      } catch (err) {
+        lastErr = err;
+        const code = (err as NodeJS.ErrnoException | undefined)?.code;
+        if (code === 'EADDRINUSE' && attempt < 5) {
+          await new Promise<void>((r) => setTimeout(r, 120));
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastErr;
   }
 
   private publishRateTick() {
@@ -595,7 +651,12 @@ export class PcProxyEngine extends EventEmitter {
   }
 
   private handleLocalClient(clientSocket: net.Socket) {
+    const onPreDataEnd = () => {
+      if (!clientSocket.destroyed) clientSocket.destroy();
+    };
+    clientSocket.once('end', onPreDataEnd);
     clientSocket.once('data', (firstChunk) => {
+      clientSocket.removeListener('end', onPreDataEnd);
       if (firstChunk.length === 0) {
         clientSocket.destroy();
         return;
@@ -612,8 +673,14 @@ export class PcProxyEngine extends EventEmitter {
   private handleLocalSocks5(clientSocket: net.Socket, firstChunk: Buffer) {
     let buf = firstChunk;
     let stage: 'greeting' | 'request' = 'greeting';
+    let handshakeDone = false;
+
+    const onPreHandshakeEnd = () => {
+      if (!handshakeDone && !clientSocket.destroyed) clientSocket.destroy();
+    };
 
     const onData = async (chunk: Buffer) => {
+      if (handshakeDone) return;
       buf = Buffer.concat([buf, chunk]);
       if (stage === 'greeting') {
         if (buf.length < 2) return;
@@ -638,13 +705,27 @@ export class PcProxyEngine extends EventEmitter {
           if (buf.length < 5 + len + 2) return;
           targetHost = buf.subarray(5, 5 + len).toString('utf8');
           offset = 5 + len;
+        } else if (atyp === 0x04) {
+          if (buf.length < 22) return;
+          const groups: string[] = [];
+          for (let i = 0; i < 16; i += 2) {
+            groups.push(buf.readUInt16BE(4 + i).toString(16));
+          }
+          targetHost = groups.join(':');
+          offset = 20;
         } else {
+          handshakeDone = true;
+          clientSocket.removeListener('end', onPreHandshakeEnd);
+          clientSocket.removeListener('data', onData);
           clientSocket.end(Buffer.from([0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
           return;
         }
         const targetPort = buf.readUInt16BE(offset);
         const leftover = buf.subarray(offset + 2);
+        handshakeDone = true;
+        clientSocket.removeListener('end', onPreHandshakeEnd);
         clientSocket.removeListener('data', onData);
+        clientSocket.pause();
 
         if (cmd !== 0x01) {
           clientSocket.end(Buffer.from([0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
@@ -656,6 +737,10 @@ export class PcProxyEngine extends EventEmitter {
 
         try {
           const routed = await this.openRoutedUpstream(sessionId, srcPort, targetHost, targetPort);
+          if (clientSocket.destroyed) {
+            if (!routed.stream.destroyed) routed.stream.destroy();
+            return;
+          }
           clientSocket.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
           const connLabel =
             routed.resolvedIp && routed.resolvedIp !== targetHost
@@ -683,24 +768,36 @@ export class PcProxyEngine extends EventEmitter {
               err instanceof Error ? err.message : String(err)
             }`
           );
-          clientSocket.end(Buffer.from([0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
+          if (!clientSocket.destroyed) {
+            clientSocket.end(Buffer.from([0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
+          }
         }
       }
     };
 
+    clientSocket.once('end', onPreHandshakeEnd);
     clientSocket.on('data', onData);
     void onData(Buffer.alloc(0));
   }
 
   private handleLocalHttp(clientSocket: net.Socket, firstChunk: Buffer) {
     let buf = firstChunk;
+    let handshakeDone = false;
+
+    const onPreHandshakeEnd = () => {
+      if (!handshakeDone && !clientSocket.destroyed) clientSocket.destroy();
+    };
 
     const onData = async (chunk: Buffer) => {
+      if (handshakeDone) return;
       buf = Buffer.concat([buf, chunk]);
       const headerEnd = buf.indexOf('\r\n\r\n');
       if (headerEnd < 0) return;
 
+      handshakeDone = true;
+      clientSocket.removeListener('end', onPreHandshakeEnd);
       clientSocket.removeListener('data', onData);
+      clientSocket.pause();
       const headerText = buf.subarray(0, headerEnd).toString('latin1');
       const leftover = buf.subarray(headerEnd + 4);
       const firstLine = headerText.split(/\r?\n/)[0] ?? '';
@@ -715,12 +812,29 @@ export class PcProxyEngine extends EventEmitter {
       const srcPort = clientSocket.remotePort ?? 0;
 
       if (method.toUpperCase() === 'CONNECT') {
-        const lastColon = rawTarget.lastIndexOf(':');
-        const targetHost = lastColon > 0 ? rawTarget.slice(0, lastColon) : rawTarget;
-        const targetPort = lastColon > 0 ? Number(rawTarget.slice(lastColon + 1)) || 443 : 443;
+        let targetHost = rawTarget;
+        let targetPort = 443;
+        if (rawTarget.startsWith('[')) {
+          const closeIdx = rawTarget.indexOf(']');
+          if (closeIdx > 1) {
+            targetHost = rawTarget.slice(1, closeIdx);
+            const afterBracket = rawTarget.slice(closeIdx + 1);
+            if (afterBracket.startsWith(':')) {
+              targetPort = Number(afterBracket.slice(1)) || 443;
+            }
+          }
+        } else {
+          const lastColon = rawTarget.lastIndexOf(':');
+          targetHost = lastColon > 0 ? rawTarget.slice(0, lastColon) : rawTarget;
+          targetPort = lastColon > 0 ? Number(rawTarget.slice(lastColon + 1)) || 443 : 443;
+        }
 
         try {
           const routed = await this.openRoutedUpstream(sessionId, srcPort, targetHost, targetPort);
+          if (clientSocket.destroyed) {
+            if (!routed.stream.destroyed) routed.stream.destroy();
+            return;
+          }
           clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
           const connLabel =
             routed.resolvedIp && routed.resolvedIp !== targetHost
@@ -748,14 +862,20 @@ export class PcProxyEngine extends EventEmitter {
               err instanceof Error ? err.message : String(err)
             }`
           );
-          clientSocket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+          if (!clientSocket.destroyed) {
+            clientSocket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+          }
         }
       } else {
         try {
           const parsedUrl = new URL(rawTarget);
-          const targetHost = parsedUrl.hostname;
+          const targetHost = parsedUrl.hostname.replace(/^\[|\]$/g, '');
           const targetPort = Number(parsedUrl.port) || (parsedUrl.protocol === 'https:' ? 443 : 80);
           const routed = await this.openRoutedUpstream(sessionId, srcPort, targetHost, targetPort);
+          if (clientSocket.destroyed) {
+            if (!routed.stream.destroyed) routed.stream.destroy();
+            return;
+          }
           const connLabel =
             routed.resolvedIp && routed.resolvedIp !== targetHost
               ? `${routed.targetLabel} (${routed.resolvedIp})`
@@ -766,8 +886,18 @@ export class PcProxyEngine extends EventEmitter {
             `#${sessionId} 建立连接 -> ${connLabel}:${targetPort} [源端口:${srcPort}] | 依据: ${routed.routeReason}`
           );
           const rewrittenFirstLine = `${method} ${parsedUrl.pathname}${parsedUrl.search} HTTP/1.1`;
-          const restHeaders = headerText.split(/\r?\n/).slice(1).join('\r\n');
-          const outboundReq = Buffer.from(`${rewrittenFirstLine}\r\n${restHeaders}\r\n\r\n`, 'latin1');
+          const restHeaders = headerText
+            .split(/\r?\n/)
+            .slice(1)
+            .filter((line) => !/^proxy-authorization:/i.test(line))
+            .map((line) => line.replace(/^proxy-connection:/i, 'Connection:'))
+            .join('\r\n');
+          const outboundReq = Buffer.from(
+            restHeaders
+              ? `${rewrittenFirstLine}\r\n${restHeaders}\r\n\r\n`
+              : `${rewrittenFirstLine}\r\n\r\n`,
+            'latin1'
+          );
           const initialPayload =
             leftover.length > 0 ? Buffer.concat([outboundReq, leftover]) : outboundReq;
           this.pipeStreams(
@@ -787,11 +917,14 @@ export class PcProxyEngine extends EventEmitter {
               err instanceof Error ? err.message : String(err)
             }`
           );
-          clientSocket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+          if (!clientSocket.destroyed) {
+            clientSocket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+          }
         }
       }
     };
 
+    clientSocket.once('end', onPreHandshakeEnd);
     clientSocket.on('data', onData);
     void onData(Buffer.alloc(0));
   }
@@ -909,8 +1042,16 @@ export class PcProxyEngine extends EventEmitter {
       if (!client.destroyed) {
         if (sendRst && typeof client.resetAndDestroy === 'function') {
           client.resetAndDestroy();
-        } else {
+        } else if (isError) {
           client.destroy();
+        } else {
+          if (!client.writableEnded) {
+            client.end();
+          }
+          const destroyTimer = setTimeout(() => {
+            if (!client.destroyed) client.destroy();
+          }, 1500);
+          destroyTimer.unref?.();
         }
       }
       if (!activeUpstream.destroyed) activeUpstream.destroy();
@@ -1135,12 +1276,16 @@ export class PcProxyEngine extends EventEmitter {
       const onError = (err: Error) => {
         void onUpstreamEnd(err);
       };
+      const onEnd = () => {
+        void onUpstreamEnd(null);
+      };
       const onClose = () => {
         void onUpstreamEnd(null);
       };
 
       stream.on('data', onData);
       stream.on('error', onError);
+      stream.on('end', onEnd);
       stream.on('close', onClose);
     };
 
@@ -1153,7 +1298,9 @@ export class PcProxyEngine extends EventEmitter {
     client.on('data', sendToUpstream);
     client.on('end', () => {
       clientEnded = true;
-      closeAll('客户端主动断开 (App FIN)', false);
+      if (!activeUpstream.destroyed && !activeUpstream.writableEnded) {
+        activeUpstream.end();
+      }
     });
     client.on('error', (err) => {
       const isReset = LocalProbeEvaluator.isConnectionResetThrowable(err);
@@ -1165,6 +1312,15 @@ export class PcProxyEngine extends EventEmitter {
     client.on('close', () => {
       closeAll(clientEnded ? '客户端主动断开 (App FIN)' : '客户端关闭连接', false);
     });
+
+    if (client.readableEnded) {
+      clientEnded = true;
+      if (!activeUpstream.destroyed && !activeUpstream.writableEnded) {
+        activeUpstream.end();
+      }
+    } else if (!client.destroyed) {
+      client.resume();
+    }
   }
 
   private async openUpstreamProxyStream(targetHost: string, targetPort: number): Promise<Duplex> {
@@ -1172,11 +1328,10 @@ export class PcProxyEngine extends EventEmitter {
     if (!profile) throw new Error('未选择代理节点');
 
     if (profile.protocol === ProxyProtocol.MTLS_MUX) {
-      const channel = this.mtlsChannel ?? pcTunnelManager.borrowActiveMuxChannel(profile);
+      const channel = pcTunnelManager.borrowActiveMuxChannel(profile);
       if (!channel) {
         throw new Error('请先导入客户端证书 (.p12 / .pfx / .bks)');
       }
-      this.mtlsChannel = channel;
       return channel.openStream(targetHost, targetPort);
     }
     if (profile.protocol === ProxyProtocol.SOCKS5) {
@@ -1330,6 +1485,28 @@ export class PcProxyEngine extends EventEmitter {
 
     const displayTarget =
       resolvedIp && resolvedIp !== targetHost ? `${targetHost} (${resolvedIp})` : targetHost;
+
+    const cleanHostLower = targetHost.trim().toLowerCase();
+    const isLoopbackTarget =
+      cleanHostLower === 'localhost' ||
+      cleanHostLower === '::1' ||
+      cleanHostLower === '127.0.0.1' ||
+      resolvedIp === '127.0.0.1' ||
+      resolvedIp.startsWith('127.');
+    if (isLoopbackTarget) {
+      const stream = await this.openDirectStream(targetHost, targetPort, LOCAL_CONNECT_TIMEOUT_MS);
+      const cacheKey = RoutingRuleMatcher.normalizePattern(`${targetHost}:${targetPort}`);
+      this.recordRoute(targetHost, resolvedIp, targetPort, RouteOutcome.RULE_DIRECT);
+      return {
+        stream,
+        outcome: RouteOutcome.RULE_DIRECT,
+        targetLabel: targetHost,
+        cacheKey,
+        resolvedIp,
+        routeReason: '本机回环地址 · 始终本地直连',
+        canAutoFailoverOnReset: false,
+      };
+    }
 
     const rawDecision = RoutingRuleMatcher.evaluate(
       domain,
@@ -1884,7 +2061,11 @@ export class PcProxyEngine extends EventEmitter {
     }
   }
 
-  async stop(silent = false): Promise<void> {
+  stop(silent = false): Promise<void> {
+    return this.enqueueLifecycle(() => this.stopInternal(silent));
+  }
+
+  private async stopInternal(silent = false): Promise<void> {
     pcTunnelManager.unregisterTunnelClosedListener(this.tunnelClosedListener);
     if (this.rateTimer) {
       clearInterval(this.rateTimer);
@@ -1906,12 +2087,17 @@ export class PcProxyEngine extends EventEmitter {
     }
     this.activeSockets.clear();
 
-    this.mtlsChannel = null;
-
     if (this.server) {
       const srv = this.server;
       this.server = null;
-      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      (srv as unknown as { closeAllConnections?: () => void }).closeAllConnections?.();
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 1500);
+        srv.close(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
     }
 
     await disableOsSystemProxy();
