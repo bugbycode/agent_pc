@@ -31,6 +31,9 @@ const LOCAL_PROXY_PORT = 10808;
 const MAX_LOGS = 2000;
 const MAX_ROUTE_RECORDS = 120;
 const MAX_ACTIVE_TCP_SESSIONS = 256;
+const MAX_CONCURRENT_DNS_QUERIES = 16;
+const MAX_PENDING_DNS_QUERIES = 96;
+const LOCAL_DNS_LOOKUP_TIMEOUT_MS = 1800;
 const MAX_REPLAY_BUFFER_BYTES = 32 * 1024;
 const LOCAL_PROBE_TIMEOUT_MS = 1800;
 const LOCAL_CONNECT_TIMEOUT_MS = 5000;
@@ -292,6 +295,9 @@ export class PcProxyEngine extends EventEmitter {
   private rateTimer: NodeJS.Timeout | null = null;
   private activeSockets = new Set<net.Socket>();
   private activeSessions = new Set<ActiveSessionControl>();
+  private activeDnsQueries = 0;
+  private pendingDnsCount = 0;
+  private dnsWaitQueue: Array<() => void> = [];
   private lifecycleQueue: Promise<unknown> = Promise.resolve();
   private readonly tunnelClosedListener = (serverId: string, reason: string) => {
     if (this.activeProfile?.id === serverId) {
@@ -598,6 +604,7 @@ export class PcProxyEngine extends EventEmitter {
               clientSocket.destroy();
               return;
             }
+            clientSocket.setNoDelay(true);
             this.activeSockets.add(clientSocket);
             clientSocket.on('close', () => this.activeSockets.delete(clientSocket));
             this.handleLocalClient(clientSocket);
@@ -1347,21 +1354,112 @@ export class PcProxyEngine extends EventEmitter {
   private async openDirectStream(
     targetHost: string,
     targetPort: number,
-    timeoutMs = 5000
+    timeoutMs = 5000,
+    resolvedIp?: string
   ): Promise<net.Socket> {
+    const dialHost =
+      resolvedIp && parseIpv4OrNull(resolvedIp) !== null ? resolvedIp : targetHost;
     return new Promise((resolve, reject) => {
-      const sock = net.createConnection({ host: targetHost, port: targetPort });
+      const sock = net.createConnection({ host: dialHost, port: targetPort });
+      let settled = false;
+      const cleanup = () => {
+        sock.setTimeout(0);
+        sock.removeListener('error', onError);
+        sock.removeListener('connect', onConnect);
+      };
+      const onError = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        sock.destroy();
+        reject(err);
+      };
+      const onConnect = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        sock.setNoDelay(true);
+        resolve(sock);
+      };
       sock.setTimeout(timeoutMs, () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
         sock.destroy();
         reject(new Error('本地连接超时'));
       });
-      sock.on('error', (err) => reject(err));
-      sock.on('connect', () => {
-        sock.setTimeout(0);
-        sock.setNoDelay(true);
-        resolve(sock);
-      });
+      sock.once('error', onError);
+      sock.once('connect', onConnect);
     });
+  }
+
+  private async lookupIpv4Bounded(host: string): Promise<string | null> {
+    if (this.pendingDnsCount >= MAX_PENDING_DNS_QUERIES) {
+      return null;
+    }
+    this.pendingDnsCount += 1;
+    let acquired = false;
+    try {
+      if (this.activeDnsQueries >= MAX_CONCURRENT_DNS_QUERIES) {
+        const gotPermit = await new Promise<boolean>((resolve) => {
+          let done = false;
+          const timer = setTimeout(() => {
+            if (done) return;
+            done = true;
+            const idx = this.dnsWaitQueue.indexOf(grant);
+            if (idx >= 0) this.dnsWaitQueue.splice(idx, 1);
+            resolve(false);
+          }, LOCAL_DNS_LOOKUP_TIMEOUT_MS);
+          timer.unref?.();
+          const grant = () => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            resolve(true);
+          };
+          this.dnsWaitQueue.push(grant);
+        });
+        if (!gotPermit) return null;
+      }
+      this.activeDnsQueries += 1;
+      acquired = true;
+
+      return await new Promise<string | null>((resolve) => {
+        let finished = false;
+        const timer = setTimeout(() => {
+          if (finished) return;
+          finished = true;
+          resolve(null);
+        }, LOCAL_DNS_LOOKUP_TIMEOUT_MS);
+        timer.unref?.();
+
+        dns
+          .lookup(host, { family: 4 })
+          .then(
+            (res) => {
+              if (!finished) {
+                finished = true;
+                clearTimeout(timer);
+                resolve(res.address);
+              }
+            },
+            () => {
+              if (!finished) {
+                finished = true;
+                clearTimeout(timer);
+                resolve(null);
+              }
+            }
+          );
+      });
+    } finally {
+      this.pendingDnsCount = Math.max(0, this.pendingDnsCount - 1);
+      if (acquired) {
+        this.activeDnsQueries = Math.max(0, this.activeDnsQueries - 1);
+        const next = this.dnsWaitQueue.shift();
+        if (next) next();
+      }
+    }
   }
 
   private describeProbeException(err: unknown): string {
@@ -1460,21 +1558,22 @@ export class PcProxyEngine extends EventEmitter {
     targetPort: number
   ): Promise<RoutedStreamResult> {
     const ipInt = parseIpv4OrNull(targetHost);
-    const domain = ipInt === null ? targetHost : null;
+    const isIpLiteral = ipInt !== null || net.isIP(targetHost) !== 0;
+    const domain = isIpLiteral ? null : targetHost;
     let resolvedIp = targetHost;
     let resolvedIpInt = ipInt;
 
-    if (resolvedIpInt === null) {
-      try {
-        const res = await dns.lookup(targetHost, { family: 4 });
-        resolvedIp = res.address;
-        resolvedIpInt = parseIpv4OrNull(res.address);
+    if (!isIpLiteral) {
+      const address = await this.lookupIpv4Bounded(targetHost);
+      if (address) {
+        resolvedIp = address;
+        resolvedIpInt = parseIpv4OrNull(address);
         this.traffic = {
           ...this.traffic,
           dnsQueriesHandled: this.traffic.dnsQueriesHandled + 1,
         };
-        this.addLog(LogLevel.PROTOCOL, 'DNS', `解析 ${targetHost} -> ${res.address} (系统原生DNS)`);
-      } catch {
+        this.addLog(LogLevel.PROTOCOL, 'DNS', `解析 ${targetHost} -> ${address} (系统原生DNS)`);
+      } else {
         this.addLog(
           LogLevel.INFO,
           'DNS',
@@ -1494,7 +1593,12 @@ export class PcProxyEngine extends EventEmitter {
       resolvedIp === '127.0.0.1' ||
       resolvedIp.startsWith('127.');
     if (isLoopbackTarget) {
-      const stream = await this.openDirectStream(targetHost, targetPort, LOCAL_CONNECT_TIMEOUT_MS);
+      const stream = await this.openDirectStream(
+        targetHost,
+        targetPort,
+        LOCAL_CONNECT_TIMEOUT_MS,
+        resolvedIp
+      );
       const cacheKey = RoutingRuleMatcher.normalizePattern(`${targetHost}:${targetPort}`);
       this.recordRoute(targetHost, resolvedIp, targetPort, RouteOutcome.RULE_DIRECT);
       return {
@@ -1552,7 +1656,12 @@ export class PcProxyEngine extends EventEmitter {
         ? LOCAL_PROBE_TIMEOUT_MS
         : LOCAL_CONNECT_TIMEOUT_MS;
       try {
-        const stream = await this.openDirectStream(targetHost, targetPort, connectTimeout);
+        const stream = await this.openDirectStream(
+          targetHost,
+          targetPort,
+          connectTimeout,
+          resolvedIp
+        );
         this.recordRoute(targetHost, resolvedIp, targetPort, RouteOutcome.RULE_DIRECT);
         return {
           stream,
@@ -1778,7 +1887,12 @@ export class PcProxyEngine extends EventEmitter {
     const alreadyVerified = this.probeCache.get(cacheKey) === 'LOCAL_DIRECT';
     const connectTimeout = alreadyVerified ? LOCAL_CONNECT_TIMEOUT_MS : LOCAL_PROBE_TIMEOUT_MS;
     try {
-      const stream = await this.openDirectStream(targetHost, targetPort, connectTimeout);
+      const stream = await this.openDirectStream(
+        targetHost,
+        targetPort,
+        connectTimeout,
+        resolvedIp
+      );
       this.recordRoute(targetHost, resolvedIp, targetPort, RouteOutcome.AUTO_LOCAL);
       return {
         stream,
@@ -2000,7 +2114,12 @@ export class PcProxyEngine extends EventEmitter {
     // Step 1: First-time connection tests TCP port reachability only;
     // formal access validation decides whether live traffic succeeds locally.
     try {
-      const localStream = await this.openDirectStream(targetHost, targetPort, LOCAL_PROBE_TIMEOUT_MS);
+      const localStream = await this.openDirectStream(
+        targetHost,
+        targetPort,
+        LOCAL_PROBE_TIMEOUT_MS,
+        resolvedIp
+      );
       resolveInflight('LOCAL_DIRECT');
       this.inflightProbes.delete(cacheKey);
       this.recordRoute(targetHost, resolvedIp, targetPort, RouteOutcome.AUTO_LOCAL);

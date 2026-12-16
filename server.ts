@@ -1,3 +1,6 @@
+if (!process.env.UV_THREADPOOL_SIZE) {
+  process.env.UV_THREADPOOL_SIZE = '32';
+}
 import express from 'express';
 import net from 'node:net';
 import dns from 'node:dns/promises';

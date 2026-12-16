@@ -71,6 +71,7 @@ async function startEmbeddedDaemon() {
   serverProcess = spawn(process.execPath, [serverEntry], {
     env: {
       ...process.env,
+      UV_THREADPOOL_SIZE: process.env.UV_THREADPOOL_SIZE || '32',
       ELECTRON_RUN_AS_NODE: '1',
       NODE_ENV: 'production',
       HOST: '127.0.0.1',
