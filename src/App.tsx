@@ -142,6 +142,7 @@ export function App() {
               onQuickSetTargetRoute={vm.quickSetTargetRoute}
               onClearProbeCache={vm.clearProbeCache}
               onClearAutoRules={vm.clearAutoDetectedRules}
+              onClearForcedProxyRules={vm.clearForcedProxyRules}
             />
           )}
 

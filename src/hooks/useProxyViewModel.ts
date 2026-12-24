@@ -500,6 +500,25 @@ export function useProxyViewModel(options: {
     onShowMessage('已清空自动本地规则（强制远程规则已保留）');
   }, [onShowMessage]);
 
+  const clearForcedProxyRules = useCallback(() => {
+    const { rules: updated, removedCount } = proxyConfigRepository.clearForcedProxyRules();
+    if (removedCount > 0) {
+      setRoutingRules(updated);
+      ProxyTelemetryBus.clearProbeCache();
+      void pushDaemonConfig(proxyConfigRepository.getSettings(), updated).then(() =>
+        clearDaemonProbes()
+      );
+      ProxyTelemetryBus.log(
+        LogLevel.INFO,
+        '分流',
+        `已清空 ${removedCount} 条强制转发分流规则（本地直连与智能探测规则已保留）`
+      );
+      onShowMessage(`已清空 ${removedCount} 条强制转发规则`);
+    } else {
+      onShowMessage('当前没有强制转发规则');
+    }
+  }, [onShowMessage]);
+
   const clearLogs = useCallback(() => {
     ProxyTelemetryBus.clearLogs();
     void clearDaemonLogs();
@@ -547,6 +566,7 @@ export function useProxyViewModel(options: {
     toggleRoutingRuleEnabled,
     clearProbeCache,
     clearAutoDetectedRules,
+    clearForcedProxyRules,
     clearLogs,
   };
 }

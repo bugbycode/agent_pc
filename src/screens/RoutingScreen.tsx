@@ -33,6 +33,7 @@ interface RoutingScreenProps {
   onQuickSetTargetRoute: (target: string, action: RoutingRuleAction) => void;
   onClearProbeCache: () => void;
   onClearAutoRules: () => void;
+  onClearForcedProxyRules: () => void;
 }
 
 enum RuleFilterOption {
@@ -58,10 +59,16 @@ export const RoutingScreen: React.FC<RoutingScreenProps> = ({
   onQuickSetTargetRoute,
   onClearProbeCache,
   onClearAutoRules,
+  onClearForcedProxyRules,
 }) => {
   const [selectedTab, setSelectedTab] = useState<0 | 1 | 2>(0);
   const [showRuleDialog, setShowRuleDialog] = useState(false);
   const [editingRule, setEditingRule] = useState<RoutingRule | null>(null);
+  const [showClearForcedConfirm, setShowClearForcedConfirm] = useState(false);
+  const forcedProxyCount = useMemo(
+    () => state.routingRules.filter((r) => r.action === RoutingRuleAction.PROXY).length,
+    [state.routingRules]
+  );
 
   return (
     <div className="flex h-full w-full flex-col">
@@ -139,6 +146,7 @@ export const RoutingScreen: React.FC<RoutingScreenProps> = ({
               });
             }}
             onClearAutoRules={onClearAutoRules}
+            onRequestClearForcedProxyRules={() => setShowClearForcedConfirm(true)}
           />
         )}
 
@@ -171,6 +179,58 @@ export const RoutingScreen: React.FC<RoutingScreenProps> = ({
           }}
         />
       )}
+
+      {showClearForcedConfirm && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
+          onClick={() => setShowClearForcedConfirm(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="clear-forced-proxy-dialog-title"
+            className="w-full max-w-md rounded-2xl border border-[#334155]/60 bg-[#162038] p-5 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex flex-col items-center text-center">
+              <div className="flex h-10 w-10 items-center justify-center rounded-full bg-rose-500/15 text-rose-400">
+                <Trash2 className="h-5 w-5" />
+              </div>
+              <h3
+                id="clear-forced-proxy-dialog-title"
+                className="mt-3 text-base font-semibold text-[#F1F5F9]"
+              >
+                清空强制转发规则
+              </h3>
+              <p className="mt-2 text-sm leading-6 text-[#94A3B8]">
+                确定要清空全部 {forcedProxyCount}{' '}
+                条强制转发（远程代理）规则吗？本地直连与智能探测规则将被保留，清空后相关站点将按默认策略重新判定。
+              </p>
+            </div>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowClearForcedConfirm(false)}
+                data-testid="cancel_clear_forced_proxy_rules_button"
+                className="min-h-[40px] cursor-pointer rounded-full px-4 text-sm font-medium text-[#94A3B8] transition-colors hover:bg-[#1E293B] hover:text-[#F1F5F9]"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowClearForcedConfirm(false);
+                  onClearForcedProxyRules();
+                }}
+                data-testid="confirm_clear_forced_proxy_rules_button"
+                className="min-h-[40px] cursor-pointer rounded-full px-4 text-sm font-semibold text-rose-400 transition-colors hover:bg-rose-500/15"
+              >
+                确认清空
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
@@ -183,6 +243,7 @@ interface RulesListPaneProps {
   onToggleRuleEnabled: (ruleId: string, enabled: boolean) => void;
   onQuickChangeAction: (rule: RoutingRule, nextAction: RoutingRuleAction) => void;
   onClearAutoRules: () => void;
+  onRequestClearForcedProxyRules: () => void;
 }
 
 const RulesListPane: React.FC<RulesListPaneProps> = ({
@@ -193,6 +254,7 @@ const RulesListPane: React.FC<RulesListPaneProps> = ({
   onToggleRuleEnabled,
   onQuickChangeAction,
   onClearAutoRules,
+  onRequestClearForcedProxyRules,
 }) => {
   const [filter, setFilter] = useState<RuleFilterOption>(RuleFilterOption.ALL);
   const [searchQuery, setSearchQuery] = useState('');
@@ -200,6 +262,10 @@ const RulesListPane: React.FC<RulesListPaneProps> = ({
   const [pageSize, setPageSize] = useState(10);
 
   const hasAutoRules = useMemo(() => rules.some((r) => r.autoDetected), [rules]);
+  const forcedProxyCount = useMemo(
+    () => rules.filter((r) => r.action === RoutingRuleAction.PROXY).length,
+    [rules]
+  );
 
   const filtered = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -234,34 +300,50 @@ const RulesListPane: React.FC<RulesListPaneProps> = ({
   return (
     <div className="flex flex-col gap-3 pb-8">
       <div className="rounded-[20px] border border-[#334155]/45 bg-[#162038] p-3.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 py-1">
-            <Globe className="h-5 w-5 text-[#10B981]" />
-            <h2 className="text-base font-semibold text-[#F1F5F9]">站点端口 / IP 分流规则</h2>
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-1 items-center gap-2 py-1">
+            <Globe className="h-5 w-5 shrink-0 text-[#10B981]" />
+            <h2 className="truncate text-base font-semibold text-[#F1F5F9]">
+              站点端口 / IP 分流规则
+            </h2>
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={onAddRule}
+            data-testid="header_add_rule_button"
+            className="inline-flex min-h-[40px] shrink-0 cursor-pointer items-center gap-1 rounded-full border border-[#334155] px-3.5 text-sm font-semibold text-[#22D3EE] transition-colors hover:bg-[#1E293B]"
+          >
+            <Plus className="h-4 w-4" />
+            <span>新增</span>
+          </button>
+        </div>
+
+        {(hasAutoRules || forcedProxyCount > 0) && (
+          <div className="mt-1 flex flex-wrap items-center gap-2">
             {hasAutoRules && (
               <button
                 type="button"
                 onClick={onClearAutoRules}
                 data-testid="clear_auto_rules_button"
-                className="min-h-[40px] cursor-pointer rounded-full px-3 text-sm font-medium text-[#22D3EE] transition-colors hover:bg-[#1E293B]"
+                className="min-h-[36px] cursor-pointer rounded-full px-2.5 text-sm font-medium text-[#22D3EE] transition-colors hover:bg-[#1E293B]"
               >
                 清空自动
               </button>
             )}
-            <button
-              type="button"
-              onClick={onAddRule}
-              data-testid="header_add_rule_button"
-              className="inline-flex min-h-[40px] cursor-pointer items-center gap-1 rounded-full border border-[#334155] px-3.5 text-sm font-semibold text-[#22D3EE] transition-colors hover:bg-[#1E293B]"
-            >
-              <Plus className="h-4 w-4" />
-              <span>新增</span>
-            </button>
+            {forcedProxyCount > 0 && (
+              <button
+                type="button"
+                onClick={onRequestClearForcedProxyRules}
+                data-testid="clear_forced_proxy_rules_button"
+                className="inline-flex min-h-[36px] cursor-pointer items-center gap-1 rounded-full px-2.5 text-sm font-medium text-rose-400 transition-colors hover:bg-rose-500/15"
+              >
+                <Trash2 className="h-4 w-4" />
+                <span>清空强制转发 ({forcedProxyCount})</span>
+              </button>
+            )}
           </div>
-        </div>
+        )}
 
         <input
           type="text"

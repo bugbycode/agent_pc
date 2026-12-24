@@ -28,7 +28,7 @@ import { disableOsSystemProxy, enableOsSystemProxy } from './systemProxy.js';
 
 const LOCAL_PROXY_HOST = '127.0.0.1';
 const LOCAL_PROXY_PORT = 10808;
-const MAX_LOGS = 2000;
+const MAX_LOGS = 500;
 const MAX_ROUTE_RECORDS = 120;
 const MAX_ACTIVE_TCP_SESSIONS = 256;
 const MAX_CONCURRENT_DNS_QUERIES = 16;

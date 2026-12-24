@@ -13,7 +13,7 @@ import {
   TunnelSnapshot,
 } from '../model/proxyModels';
 
-const MAX_LOG_ENTRIES = 2000;
+const MAX_LOG_ENTRIES = 500;
 const MAX_ROUTE_RECORDS = 120;
 
 export interface TelemetryState {

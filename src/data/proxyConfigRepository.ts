@@ -354,6 +354,17 @@ export class ProxyConfigRepository {
     return updated;
   }
 
+  clearForcedProxyRules(): { rules: RoutingRule[]; removedCount: number } {
+    const current = this.getRoutingRules();
+    const updated = ProxyConfigRepository.removeForcedProxyRules(current);
+    const removedCount = current.length - updated.length;
+    if (removedCount > 0) {
+      localStorage.setItem(STORAGE_KEYS.ROUTING_RULES_JSON, JSON.stringify(updated));
+      this.persistToServer();
+    }
+    return { rules: updated, removedCount };
+  }
+
   updateSettings(transform: (prev: ProxySettings) => ProxySettings): ProxySettings {
     const current = this.getSettings();
     const next = transform(current);
@@ -599,6 +610,10 @@ export class ProxyConfigRepository {
 
   static removeAutoRulesKeepingForced(current: RoutingRule[]): RoutingRule[] {
     return current.filter((r) => !(r.autoDetected && r.action !== RoutingRuleAction.PROXY));
+  }
+
+  static removeForcedProxyRules(current: RoutingRule[]): RoutingRule[] {
+    return current.filter((r) => r.action !== RoutingRuleAction.PROXY);
   }
 }
 
